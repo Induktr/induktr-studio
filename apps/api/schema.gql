@@ -12,9 +12,25 @@ type CheckUserResponse {
   user: UserResponse
 }
 
+input ConfirmPaymentInput {
+  amountPaidUsd: Float
+  payload: String
+  provider: PaymentProvider! = STRIPE
+  purchaseId: ID!
+  signature: String!
+  transactionId: String!
+}
+
 input CreateCustomOrderInput {
   budgetUsd: Float!
   title: String!
+}
+
+input CreateDirectStripeCheckoutInput {
+  cancelUrl: String
+  idempotencyKey: String
+  productId: String!
+  successUrl: String
 }
 
 input CreateLeadInput {
@@ -25,6 +41,13 @@ input CreateLeadInput {
   name: String!
   referrer: String
   serviceType: String = "FULL_CYCLE_ENGINEERING"
+}
+
+input CreateStripeTopUpInput {
+  amountUsd: Float!
+  cancelUrl: String
+  idempotencyKey: String
+  successUrl: String
 }
 
 type CustomOrderResponse {
@@ -39,6 +62,15 @@ type CustomOrderResponse {
   status: OrderStatus!
   title: String!
   userId: ID!
+}
+
+type DirectStripeCheckoutResponse {
+  amountCents: Int!
+  checkoutUrl: String!
+  currency: String!
+  purchaseId: ID!
+  sessionId: String!
+  status: OrderStatus!
 }
 
 input InitPurchaseInput {
@@ -85,8 +117,21 @@ type Mutation {
   """Cryptographic Telegram Mini App / WebApp authentication"""
   authenticateWithTelegram(input: TelegramAuthInput!): AuthResponse!
 
+  """Confirm digital product payment via gateway signature proof/webhook"""
+  confirmPurchasePayment(input: ConfirmPaymentInput!): PurchaseResponse!
+
   """Create a custom studio engineering order"""
   createCustomOrder(input: CreateCustomOrderInput!): CustomOrderResponse!
+
+  """
+  Create a direct Stripe Checkout session for a single digital product without touching Virtual Wallet
+  """
+  createDirectStripeCheckout(input: CreateDirectStripeCheckoutInput!): DirectStripeCheckoutResponse!
+
+  """
+  Create a Stripe Checkout session to top up the Induktr Studio virtual wallet
+  """
+  createStripeTopUpSession(input: CreateStripeTopUpInput!): StripeCheckoutSessionResponse!
 
   """Initialize digital product purchase"""
   initPurchase(input: InitPurchaseInput!): PurchaseResponse!
@@ -96,11 +141,31 @@ type Mutation {
   """
   loginAsDemoFounder: AuthResponse!
 
+  """
+  Atomically debit virtual wallet balance and issue a paid digital asset purchase
+  """
+  purchaseWithWallet(input: PurchaseWithWalletInput!): WalletPurchaseOutcomeResponse!
+
+  """
+  Reconcile open Stripe Checkout sessions and return canonical Postgres ledger payment snapshot
+  """
+  reconcilePaymentState(clientKnownSpendCents: Int): PaymentSyncSnapshotResponse!
+
   """Register a new user identity in the Studio database"""
   registerUser(input: RegisterUserInput!): AuthResponse!
 
   """Submit intake lead with guaranteed idempotency and rate-limiting"""
   submitLead(input: CreateLeadInput!): LeadResponse!
+
+  """
+  Verify and idempotently settle a completed direct Stripe product purchase on return
+  """
+  syncDirectStripePurchase(purchaseId: ID, sessionId: String!): PurchaseResponse!
+
+  """
+  Verify and idempotently settle a completed Stripe Checkout session on return
+  """
+  syncStripeTopUpSession(sessionId: String!): WalletSummaryResponse!
 }
 
 enum OrderStatus {
@@ -108,6 +173,29 @@ enum OrderStatus {
   DELIVERED
   PAID
   PENDING
+}
+
+enum PaymentProvider {
+  CRYPTO
+  MOCK
+  STRIPE
+  TELEGRAM_STAR
+  WALLET
+}
+
+type PaymentSyncSnapshotResponse {
+  directStripeSpendCents: Int!
+  driftCents: Int!
+  isSynced: Boolean!
+  pendingStripeSessionsCount: Int!
+  purchases: [PurchaseResponse!]!
+  reconciledAt: String!
+  settledNowCount: Int!
+  stripeSettledDepositsCents: Int!
+  syncSource: String!
+  totalSettledSpendCents: Int!
+  wallet: WalletSummaryResponse!
+  walletSpendCents: Int!
 }
 
 type ProductResponse {
@@ -122,6 +210,8 @@ type ProductResponse {
   isActive: Boolean
   priceUsd: Float!
   slug: String!
+  stripePriceId: String
+  stripeProductId: String
   tier: String
   title: String!
   type: ProductType!
@@ -129,9 +219,11 @@ type ProductResponse {
 }
 
 enum ProductType {
+  APP_TEMPLATE
   CHEATSHEET_HIGH_LEVEL
   CHEATSHEET_LOW_LEVEL
   CONSULTATION_AUDIT
+  DICTIONARY
   UI_KIT
 }
 
@@ -143,7 +235,14 @@ type PurchaseResponse {
   product: ProductResponse
   productId: ID!
   status: OrderStatus!
+  stripePaymentIntentId: String
+  stripeSessionId: String
   userId: ID!
+}
+
+input PurchaseWithWalletInput {
+  idempotencyKey: String
+  productId: ID!
 }
 
 type Query {
@@ -175,6 +274,11 @@ type Query {
   """Retrieve user digital purchases"""
   myPurchases: [PurchaseResponse!]!
 
+  """
+  Retrieve authenticated user Induktr Studio virtual wallet and recent transactions
+  """
+  myWallet: WalletSummaryResponse!
+
   """List available studio digital products"""
   products: [ProductResponse!]!
 
@@ -187,6 +291,15 @@ input RegisterUserInput {
   firstName: String
   telegramId: String
   username: String
+}
+
+type StripeCheckoutSessionResponse {
+  amountCents: Int!
+  checkoutUrl: String!
+  currency: String!
+  sessionId: String!
+  status: WalletTxStatus!
+  transactionId: ID!
 }
 
 type SystemShowcaseResponse {
@@ -224,4 +337,51 @@ enum UserRole {
   ADMIN
   CLIENT
   STUDIO_LEAD
+}
+
+type WalletPurchaseOutcomeResponse {
+  purchase: PurchaseResponse!
+  transaction: WalletTransactionResponse!
+  wallet: WalletSummaryResponse!
+}
+
+type WalletSummaryResponse {
+  balanceCents: Int!
+  balanceUsd: Float!
+  currency: String!
+  id: ID!
+  lifetimeDepositedCents: Int!
+  lifetimeSpentCents: Int!
+  transactions: [WalletTransactionResponse!]!
+  updatedAt: String!
+  userId: ID!
+}
+
+type WalletTransactionResponse {
+  amountCents: Int!
+  balanceAfterCents: Int
+  createdAt: String!
+  description: String!
+  id: ID!
+  idempotencyKey: String
+  provider: PaymentProvider!
+  purchaseId: String
+  status: WalletTxStatus!
+  stripePaymentIntentId: String
+  stripeSessionId: String
+  type: WalletTxType!
+  walletId: ID!
+}
+
+enum WalletTxStatus {
+  CANCELLED
+  COMPLETED
+  FAILED
+  PENDING
+}
+
+enum WalletTxType {
+  DEPOSIT
+  PURCHASE
+  REFUND
 }

@@ -7,10 +7,12 @@ import { GraphQLModule } from '@nestjs/graphql';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { GqlThrottlerGuard } from './common/guards/gql-throttler.guard';
 import { AuthModule } from './modules/auth/auth.module';
+import { OptionalSessionGuard } from './modules/auth/optional-session.guard';
 import { EcommerceModule } from './modules/ecommerce/ecommerce.module';
 import { LeadModule } from './modules/lead/lead.module';
 import { PrismaModule } from './modules/prisma/prisma.module';
 import { TelegramModule } from './modules/telegram/telegram.module';
+import { WalletModule } from './modules/wallet/wallet.module';
 
 @Module({
   imports: [
@@ -21,7 +23,7 @@ import { TelegramModule } from './modules/telegram/telegram.module';
     ThrottlerModule.forRoot([
       {
         ttl: 60000,
-        limit: 10,
+        limit: 60,
       },
     ]),
     GraphQLModule.forRoot<ApolloDriverConfig>({
@@ -37,11 +39,16 @@ import { TelegramModule } from './modules/telegram/telegram.module';
     TelegramModule,
     AuthModule,
     EcommerceModule,
+    WalletModule,
   ],
   providers: [
     {
       provide: APP_GUARD,
       useClass: GqlThrottlerGuard,
+    },
+    {
+      provide: APP_GUARD,
+      useClass: OptionalSessionGuard,
     },
   ],
 })

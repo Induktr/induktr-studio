@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "dev": "bun --filter \"*\" dev",
+    "dev:purpleflow": "bun run scripts/dev-purpleflow.ts",
     "dev:web": "bun --filter @induktr/web dev",
     "dev:api": "bun --filter @induktr/api dev",
     "install:web": "bun install --filter @induktr/web",
@@ -30,12 +31,10 @@
     "typecheck": "tsc --build"
   },
   "devDependencies": {
+    "husky": "^9.1.7",
     "oxlint": "^1.89.0",
     "typescript": "^7.0.2",
     "vitest": "^5.0.5"
-  },
-  "dependencies": {
-    "husky": "^9.1.7"
   },
   "engines": {
     "bun": "1.5.4"

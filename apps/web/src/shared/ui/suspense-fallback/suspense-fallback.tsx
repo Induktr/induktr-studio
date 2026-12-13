@@ -1,15 +1,11 @@
-import type React from 'react';
+import { FC } from 'react';
 
 export interface WidgetSuspenseFallbackProps {
   label?: string;
   height?: string;
 }
 
-/**
- * Tactical Suspense Fallback (React 19 Concurrent Streaming & Hydration Standard)
- * Styled with pure TailwindCSS utility classes.
- */
-export const WidgetSuspenseFallback: React.FC<WidgetSuspenseFallbackProps> = ({
+export const WidgetSuspenseFallback: FC<WidgetSuspenseFallbackProps> = ({
   label = 'HYDRATING SYSTEM STREAM // AWAITING PAYLOAD...',
   height,
 }) => {
@@ -37,7 +33,7 @@ export const WidgetSuspenseFallback: React.FC<WidgetSuspenseFallbackProps> = ({
   );
 };
 
-export const TerminalSuspenseFallback: React.FC = () => {
+export const TerminalSuspenseFallback: FC = () => {
   return (
     <WidgetSuspenseFallback
       label="ESTABLISHING TERMINAL PROTOCOL // INITIALIZING CONSOLE STREAM..."

@@ -1,15 +1,14 @@
 import { Field, InputType, ObjectType, registerEnumType } from '@nestjs/graphql';
 import { createZodDto } from 'nestjs-zod';
-import { CreateLeadSchema, LeadResponseSchema } from '@induktr/contracts';
+import {
+  CreateLeadSchema,
+  LeadResponseSchema,
+  LeadStatusSchema,
+  type LeadStatus,
+} from '@induktr/contracts';
 
-export enum GqlLeadStatus {
-  NEW = 'NEW',
-  CONTACTED = 'CONTACTED',
-  QUALIFIED = 'QUALIFIED',
-  IN_PROGRESS = 'IN_PROGRESS',
-  COMPLETED = 'COMPLETED',
-  REJECTED = 'REJECTED',
-}
+export const GqlLeadStatus = LeadStatusSchema.enum;
+export type GqlLeadStatus = LeadStatus;
 
 registerEnumType(GqlLeadStatus, {
   name: 'LeadStatus',

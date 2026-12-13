@@ -3,55 +3,61 @@ import { createZodDto } from 'nestjs-zod';
 import {
   AuthResponseSchema,
   CheckUserResponseSchema,
+  ConfirmPaymentSchema,
   CreateCustomOrderSchema,
+  CreateDirectStripeCheckoutSchema,
   CustomOrderResponseSchema,
+  DirectStripeCheckoutResponseSchema,
   InitPurchaseSchema,
   MilestoneResponseSchema,
+  MilestoneStatusSchema,
+  type MilestoneStatus,
+  OrderStatusSchema,
+  type OrderStatus,
+  PaymentProviderSchema,
+  type PaymentProvider,
   ProductResponseSchema,
+  ProductTypeSchema,
+  type ProductType,
   PurchaseResponseSchema,
   RegisterUserSchema,
   SystemShowcaseResponseSchema,
   TelegramAuthSchema,
   UserProfileSchema,
+  UserRoleSchema,
+  type UserRole,
 } from '@induktr/contracts';
 
-export enum GqlOrderStatus {
-  PENDING = 'PENDING',
-  PAID = 'PAID',
-  DELIVERED = 'DELIVERED',
-  CANCELLED = 'CANCELLED',
-}
+export const GqlPaymentProvider = PaymentProviderSchema.enum;
+export type GqlPaymentProvider = PaymentProvider;
+
+registerEnumType(GqlPaymentProvider, {
+  name: 'PaymentProvider',
+});
+
+export const GqlOrderStatus = OrderStatusSchema.enum;
+export type GqlOrderStatus = OrderStatus;
 
 registerEnumType(GqlOrderStatus, {
   name: 'OrderStatus',
 });
 
-export enum GqlProductType {
-  UI_KIT = 'UI_KIT',
-  CHEATSHEET_HIGH_LEVEL = 'CHEATSHEET_HIGH_LEVEL',
-  CHEATSHEET_LOW_LEVEL = 'CHEATSHEET_LOW_LEVEL',
-  CONSULTATION_AUDIT = 'CONSULTATION_AUDIT',
-}
+export const GqlProductType = ProductTypeSchema.enum;
+export type GqlProductType = ProductType;
 
 registerEnumType(GqlProductType, {
   name: 'ProductType',
 });
 
-export enum GqlUserRole {
-  CLIENT = 'CLIENT',
-  STUDIO_LEAD = 'STUDIO_LEAD',
-  ADMIN = 'ADMIN',
-}
+export const GqlUserRole = UserRoleSchema.enum;
+export type GqlUserRole = UserRole;
 
 registerEnumType(GqlUserRole, {
   name: 'UserRole',
 });
 
-export enum GqlMilestoneStatus {
-  PENDING = 'PENDING',
-  IN_PROGRESS = 'IN_PROGRESS',
-  COMPLETED = 'COMPLETED',
-}
+export const GqlMilestoneStatus = MilestoneStatusSchema.enum;
+export type GqlMilestoneStatus = MilestoneStatus;
 
 registerEnumType(GqlMilestoneStatus, {
   name: 'MilestoneStatus',
@@ -62,17 +68,17 @@ export class UserResponse extends createZodDto(UserProfileSchema) {
   @Field(() => ID)
   id!: string;
 
-  @Field({ nullable: true })
-  telegramId?: string;
+  @Field(() => String, { nullable: true })
+  telegramId?: string | null;
 
-  @Field({ nullable: true })
-  username?: string;
+  @Field(() => String, { nullable: true })
+  username?: string | null;
 
-  @Field({ nullable: true })
-  firstName?: string;
+  @Field(() => String, { nullable: true })
+  firstName?: string | null;
 
-  @Field({ nullable: true })
-  email?: string;
+  @Field(() => String, { nullable: true })
+  email?: string | null;
 
   @Field(() => GqlUserRole)
   role!: GqlUserRole;
@@ -110,11 +116,11 @@ export class ProductResponse extends createZodDto(ProductResponseSchema) {
   @Field({ nullable: true })
   version?: string;
 
-  @Field({ nullable: true })
-  fileSize?: string;
+  @Field(() => String, { nullable: true })
+  fileSize?: string | null;
 
   @Field(() => Int, { nullable: true })
-  componentCount?: number;
+  componentCount?: number | null;
 
   @Field(() => [String], { nullable: true })
   features?: string[];
@@ -124,6 +130,12 @@ export class ProductResponse extends createZodDto(ProductResponseSchema) {
 
   @Field(() => Boolean, { nullable: true })
   isActive?: boolean;
+
+  @Field(() => String, { nullable: true })
+  stripeProductId?: string | null;
+
+  @Field(() => String, { nullable: true })
+  stripePriceId?: string | null;
 
   @Field()
   createdAt!: string;
@@ -149,8 +161,14 @@ export class PurchaseResponse extends createZodDto(PurchaseResponseSchema) {
   @Field(() => GqlOrderStatus)
   status!: GqlOrderStatus;
 
-  @Field({ nullable: true })
-  downloadUrl?: string;
+  @Field(() => String, { nullable: true })
+  downloadUrl?: string | null;
+
+  @Field(() => String, { nullable: true })
+  stripeSessionId?: string | null;
+
+  @Field(() => String, { nullable: true })
+  stripePaymentIntentId?: string | null;
 
   @Field()
   createdAt!: string;
@@ -173,8 +191,8 @@ export class MilestoneResponse extends createZodDto(MilestoneResponseSchema) {
   @Field(() => GqlMilestoneStatus)
   status!: GqlMilestoneStatus;
 
-  @Field({ nullable: true })
-  completedAt?: string;
+  @Field(() => String, { nullable: true })
+  completedAt?: string | null;
 
   @Field({ nullable: true })
   createdAt?: string;
@@ -203,14 +221,14 @@ export class CustomOrderResponse extends createZodDto(CustomOrderResponseSchema)
   @Field(() => GqlOrderStatus)
   status!: GqlOrderStatus;
 
-  @Field({ nullable: true })
-  sprint?: string;
+  @Field(() => String, { nullable: true })
+  sprint?: string | null;
 
-  @Field({ nullable: true })
-  deliveryDate?: string;
+  @Field(() => String, { nullable: true })
+  deliveryDate?: string | null;
 
-  @Field({ nullable: true })
-  nextReviewDate?: string;
+  @Field(() => String, { nullable: true })
+  nextReviewDate?: string | null;
 
   @Field(() => [MilestoneResponse], { defaultValue: [] })
   milestones!: MilestoneResponse[];
@@ -280,6 +298,27 @@ export class InitPurchaseInput extends createZodDto(InitPurchaseSchema) {
 }
 
 @InputType()
+export class ConfirmPaymentInput extends createZodDto(ConfirmPaymentSchema) {
+  @Field(() => ID)
+  purchaseId!: string;
+
+  @Field()
+  transactionId!: string;
+
+  @Field(() => GqlPaymentProvider, { defaultValue: GqlPaymentProvider.STRIPE })
+  provider!: GqlPaymentProvider;
+
+  @Field()
+  signature!: string;
+
+  @Field(() => Float, { nullable: true })
+  amountPaidUsd?: number;
+
+  @Field({ nullable: true })
+  payload?: string;
+}
+
+@InputType()
 export class TelegramAuthInput extends createZodDto(TelegramAuthSchema) {
   @Field()
   initData!: string;
@@ -316,4 +355,40 @@ export class RegisterUserInput extends createZodDto(RegisterUserSchema) {
 
   @Field({ nullable: true })
   telegramId?: string;
+}
+
+@InputType()
+export class CreateDirectStripeCheckoutInput extends createZodDto(CreateDirectStripeCheckoutSchema) {
+  @Field()
+  productId!: string;
+
+  @Field(() => String, { nullable: true })
+  successUrl?: string;
+
+  @Field(() => String, { nullable: true })
+  cancelUrl?: string;
+
+  @Field(() => String, { nullable: true })
+  idempotencyKey?: string;
+}
+
+@ObjectType()
+export class DirectStripeCheckoutResponse extends createZodDto(DirectStripeCheckoutResponseSchema) {
+  @Field(() => ID)
+  purchaseId!: string;
+
+  @Field()
+  sessionId!: string;
+
+  @Field()
+  checkoutUrl!: string;
+
+  @Field(() => Int)
+  amountCents!: number;
+
+  @Field()
+  currency!: string;
+
+  @Field(() => GqlOrderStatus)
+  status!: GqlOrderStatus;
 }

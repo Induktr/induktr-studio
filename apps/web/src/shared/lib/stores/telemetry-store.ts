@@ -41,46 +41,17 @@ const SERVER_SNAPSHOT: TelemetrySnapshot = Object.freeze({
   equalizerBars: Object.freeze([...STATIC_BASE_BARS]),
 });
 
-interface MutableTelemetrySnapshot {
-  hudAngle: number;
-  coordX: number;
-  coordY: number;
-  fps: number;
-  pulseTick: number;
-  equalizerBars: readonly number[];
-}
-
 /**
  * Functional Telemetry Engine Factory
- * Zero-allocation 60Hz functional RAF telemetry engine utilizing SIN_LUT,
- * pre-allocated double-buffer snapshots, and reference-counted RAF scheduling.
+ * 60Hz functional RAF telemetry engine utilizing SIN_LUT, immutable shallow-frozen
+ * snapshot records (React 19 Concurrent / useSyncExternalStore safe), and reference-counted RAF scheduling.
  */
 export function createTelemetryEngine(): TelemetryEngine {
   const listeners = new Set<() => void>();
 
-  const barsA: number[] = Array.from(STATIC_BASE_BARS);
-  const barsB: number[] = Array.from(STATIC_BASE_BARS);
-
-  const snapshotA: MutableTelemetrySnapshot = {
-    hudAngle: 0,
-    coordX: 0.0166,
-    coordY: 0.0000,
-    fps: 60,
-    pulseTick: 0,
-    equalizerBars: barsA,
-  };
-
-  const snapshotB: MutableTelemetrySnapshot = {
-    hudAngle: 0,
-    coordX: 0.0166,
-    coordY: 0.0000,
-    fps: 60,
-    pulseTick: 0,
-    equalizerBars: barsB,
-  };
-
-  let activeSnapshot: TelemetrySnapshot = snapshotA;
-  let useBufferA = true;
+  let activeSnapshot: TelemetrySnapshot = SERVER_SNAPSHOT;
+  let hudAngle = 0;
+  let pulseTick = 0;
   let currentFps = 60;
 
   const controller = new AbortController();
@@ -97,7 +68,7 @@ export function createTelemetryEngine(): TelemetryEngine {
   };
 
   const start = (): void => {
-    if (rafId !== null) return;
+    if (controller.signal.aborted || rafId !== null) return;
     if (typeof window === 'undefined' || typeof requestAnimationFrame === 'undefined') return;
 
     let lastTime = performance.now();
@@ -119,22 +90,24 @@ export function createTelemetryEngine(): TelemetryEngine {
         lastFpsUpdate = now;
       }
 
-      useBufferA = !useBufferA;
-      const targetSnapshot = useBufferA ? snapshotA : snapshotB;
-      const targetBars = useBufferA ? barsA : barsB;
-
+      const bars: number[] = new Array(BARS_COUNT);
       for (let idx = 0; idx < BARS_COUNT; idx++) {
         const baseH = STATIC_BASE_BARS[idx] ?? 0;
-        targetBars[idx] = Math.min(100, Math.max(15, baseH + fastSin(t * 3 + idx) * 16));
+        bars[idx] = Math.min(100, Math.max(15, baseH + fastSin(t * 3 + idx) * 16));
       }
 
-      targetSnapshot.hudAngle = (targetSnapshot.hudAngle + 0.35) % 360;
-      targetSnapshot.coordX = 0.0166 + fastSin(t) * 0.0008;
-      targetSnapshot.coordY = 0.0000 + fastSin(t * 1.5) * 0.0004;
-      targetSnapshot.fps = currentFps;
-      targetSnapshot.pulseTick = (targetSnapshot.pulseTick + 1) % 100;
+      hudAngle = (hudAngle + 0.35) % 360;
+      pulseTick = (pulseTick + 1) % 100;
 
-      activeSnapshot = targetSnapshot;
+      // Immutable shallow-frozen snapshot records for React 19 useSyncExternalStore progression
+      activeSnapshot = Object.freeze({
+        hudAngle,
+        coordX: 0.0166 + fastSin(t) * 0.0008,
+        coordY: 0.0000 + fastSin(t * 1.5) * 0.0004,
+        fps: currentFps,
+        pulseTick,
+        equalizerBars: Object.freeze(bars),
+      });
 
       for (const listener of listeners) {
         listener();

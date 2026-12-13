@@ -213,3 +213,15 @@ body {
   transform-origin: center;
 }
 
+/* Native Modal Dialog Top-Layer Scroll Containment */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(7, 10, 18, 0.78);
+  backdrop-filter: blur(4px);
+}
+

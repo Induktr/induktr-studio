@@ -11,6 +11,9 @@ interface MockPrismaClient {
     create: ReturnType<typeof vi.fn>;
     findMany: ReturnType<typeof vi.fn>;
   };
+  notificationLog: {
+    create: ReturnType<typeof vi.fn>;
+  };
 }
 
 interface MockTelegramService {
@@ -29,6 +32,9 @@ describe('LeadService', () => {
         findFirst: vi.fn(),
         create: vi.fn(),
         findMany: vi.fn(),
+      },
+      notificationLog: {
+        create: vi.fn().mockResolvedValue({ id: 'nl-1' }),
       },
     };
 
@@ -111,6 +117,53 @@ describe('LeadService', () => {
 
   it('cleans up and finalizes SQLite L1 cache on module destroy', () => {
     expect(() => service.onModuleDestroy()).not.toThrow();
+  });
+
+  it('recovers gracefully from Prisma P2002 collision by re-fetching existing lead and populating L1 cache', async () => {
+    mockPrisma.lead.findUnique.mockResolvedValueOnce(null);
+
+    class MockP2002Error extends Error {
+      code = 'P2002';
+      constructor() {
+        super('Unique constraint failed on the fields: (idempotencyKey)');
+      }
+    }
+    mockPrisma.lead.create.mockRejectedValueOnce(new MockP2002Error());
+
+    const createdAt = new Date('2026-10-22T12:00:00Z');
+    mockPrisma.lead.findUnique.mockResolvedValueOnce({
+      id: 'concurrent-winner-id',
+      name: 'Concurrent Winner',
+      contact: 'winner@example.com',
+      budget: '$20,000+',
+      description: 'Concurrent lead submission',
+      status: 'NEW',
+      createdAt,
+    });
+
+    const raceKey = 'c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f';
+    const result = await service.submitLead({
+      name: 'Concurrent Loser',
+      contact: 'loser@example.com',
+      budget: '$20,000+',
+      description: 'Concurrent lead submission',
+      idempotencyKey: raceKey,
+    });
+
+    expect(result.id).toBe('concurrent-winner-id');
+    expect(result.name).toBe('Concurrent Winner');
+    expect(mockPrisma.lead.findUnique).toHaveBeenCalledTimes(2);
+
+    // Verify L1 cache is populated by calling submitLead again and confirming no DB call
+    const cachedResult = await service.submitLead({
+      name: 'Third Attempt',
+      contact: 'third@example.com',
+      budget: '$20,000+',
+      description: 'Concurrent lead submission',
+      idempotencyKey: raceKey,
+    });
+    expect(cachedResult.id).toBe('concurrent-winner-id');
+    expect(mockPrisma.lead.findUnique).toHaveBeenCalledTimes(2);
   });
 
   it('creates new lead and queues asynchronous Telegram notification', async () => {
@@ -213,5 +266,110 @@ describe('LeadService', () => {
     mockPrisma.lead.findFirst.mockResolvedValue(null);
     const lead = await service.getLeadById('non-existent');
     expect(lead).toBeNull();
+  });
+
+  describe('Anti-Fragility: Zero Lead Loss on Outbound Glitches', () => {
+    it('preserves high-ticket lead in DB and L1 cache even when Telegram throws a network exception', async () => {
+      mockPrisma.lead.findUnique.mockResolvedValue(null);
+      mockTelegram.sendLeadNotification.mockRejectedValueOnce(
+        new Error('504 Gateway Timeout: telegram api unreachable'),
+      );
+
+      const createdAt = new Date('2026-10-25T14:00:00Z');
+      const leadId = 'enterprise-lead-50k';
+      const idempKey = 'lead-f8e9d0c1b2a3';
+
+      mockPrisma.lead.create.mockResolvedValue({
+        id: leadId,
+        name: 'Enterprise VP',
+        contact: 'vp@fortune500.com',
+        budget: '$50,000+',
+        description: 'Global design system overhaul',
+        serviceType: 'FULL_CYCLE_ENGINEERING',
+        referrer: 'direct',
+        status: 'NEW',
+        createdAt,
+      });
+
+      // Submit lead — must NOT throw or fail despite Telegram rejection
+      const result = await service.submitLead({
+        name: 'Enterprise VP',
+        contact: 'vp@fortune500.com',
+        budget: '$50,000+',
+        description: 'Global design system overhaul',
+        idempotencyKey: idempKey,
+      });
+
+      expect(result.id).toBe(leadId);
+      expect(result.status).toBe(GqlLeadStatus.NEW);
+      expect(mockPrisma.lead.create).toHaveBeenCalledTimes(1);
+
+      // Verify L1 cache was written by calling submitLead again
+      const cachedResult = await service.submitLead({
+        name: 'Enterprise VP',
+        contact: 'vp@fortune500.com',
+        budget: '$50,000+',
+        description: 'Global design system overhaul',
+        idempotencyKey: idempKey,
+      });
+      expect(cachedResult.id).toBe(leadId);
+      // No extra DB call for lead creation
+      expect(mockPrisma.lead.create).toHaveBeenCalledTimes(1);
+
+      // Wait for microtask to finish exception handling
+      await new Promise((res) => setTimeout(res, 50));
+
+      // Must record failure audit in NotificationLog
+      expect(mockPrisma.notificationLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            channel: 'TELEGRAM_LEAD_DISPATCH',
+            delivered: false,
+            errorMessage: expect.stringContaining('504 Gateway Timeout'),
+          }),
+        }),
+      );
+    });
+
+    it('records failed delivery in NotificationLog when Telegram delivery returns false (retries exhausted)', async () => {
+      mockPrisma.lead.findUnique.mockResolvedValue(null);
+      mockTelegram.sendLeadNotification.mockResolvedValueOnce(false);
+
+      const createdAt = new Date('2026-10-25T15:00:00Z');
+      mockPrisma.lead.create.mockResolvedValue({
+        id: 'lead-drop-1',
+        name: 'Startup Founder',
+        contact: 'founder@stealth.io',
+        budget: '$25,000+',
+        description: 'Core application MVP',
+        serviceType: 'FULL_CYCLE_ENGINEERING',
+        status: 'NEW',
+        createdAt,
+      });
+
+      const idempKey = 'lead-a9b8c7d6e5f4';
+      const result = await service.submitLead({
+        name: 'Startup Founder',
+        contact: 'founder@stealth.io',
+        budget: '$25,000+',
+        description: 'Core application MVP',
+        idempotencyKey: idempKey,
+      });
+
+      expect(result.id).toBe('lead-drop-1');
+
+      // Wait for async dispatch
+      await new Promise((res) => setTimeout(res, 50));
+
+      expect(mockPrisma.notificationLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            channel: 'TELEGRAM_LEAD_DISPATCH',
+            delivered: false,
+            errorMessage: 'TELEGRAM_DELIVERY_FAILED_RETRIES_EXHAUSTED',
+          }),
+        }),
+      );
+    });
   });
 });

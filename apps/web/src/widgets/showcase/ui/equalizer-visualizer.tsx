@@ -4,10 +4,20 @@ import { telemetryEngine } from '@/shared/lib/stores/telemetry-store';
 
 const BAR_COUNT = 16;
 
+function applyEqualizerBars(barNodes: HTMLCollection, bars: readonly number[]): void {
+  const count = Math.min(barNodes.length, bars.length);
+  for (let i = 0; i < count; i++) {
+    const bar = barNodes.item(i);
+    if (bar instanceof HTMLElement) {
+      bar.style.transform = `scaleY(${((bars[i] ?? 35) / 100).toFixed(4)})`;
+    }
+  }
+}
+
 /**
  * Isolated Telemetry Equalizer Visualizer (Zero-Re-render Fiber Architecture)
  * Bypasses React Fiber reconciliation via useRef direct DOM mutations for the 16 audio bars.
- * Ensures the parent ShowcaseWidget and all its cards/nodes render only on explicit user interaction.
+ * Respects `prefers-reduced-motion: reduce` by settling onto static server snapshot without 60Hz RAF subscription.
  */
 export const EqualizerVisualizer: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -18,33 +28,51 @@ export const EqualizerVisualizer: React.FC = () => {
 
     const controller = new AbortController();
     const { signal } = controller;
-
     const barNodes = container.children;
 
-    const unsubscribe = telemetryEngine.subscribe(() => {
-      if (signal.aborted) {
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+
+    let unsubscribe: (() => void) | null = null;
+
+    const syncSubscription = () => {
+      if (signal.aborted) return;
+
+      if (mediaQuery?.matches) {
+        unsubscribe?.();
+        unsubscribe = null;
+        applyEqualizerBars(barNodes, telemetryEngine.getServerSnapshot().equalizerBars);
         return;
       }
-      const { equalizerBars } = telemetryEngine.getSnapshot();
-      const count = Math.min(barNodes.length, equalizerBars.length);
-      for (let i = 0; i < count; i++) {
-        const bar = barNodes[i] as HTMLElement;
-        if (bar) {
-          bar.style.transform = `scaleY(${((equalizerBars[i] ?? 35) / 100).toFixed(4)})`;
-        }
+
+      if (!unsubscribe) {
+        unsubscribe = telemetryEngine.subscribe(() => {
+          if (signal.aborted) return;
+          applyEqualizerBars(barNodes, telemetryEngine.getSnapshot().equalizerBars);
+        });
       }
-    });
+    };
+
+    syncSubscription();
+    mediaQuery?.addEventListener('change', syncSubscription, { signal });
 
     return () => {
       controller.abort();
-      unsubscribe();
+      unsubscribe?.();
+      unsubscribe = null;
     };
   }, []);
 
-  const initialBars = telemetryEngine.getSnapshot().equalizerBars;
+  const initialBars = telemetryEngine.getServerSnapshot().equalizerBars;
 
   return (
-    <div ref={containerRef} className="flex items-end justify-between h-12 pt-2 gap-1">
+    <div
+      ref={containerRef}
+      aria-hidden="true"
+      className="flex items-end justify-between h-12 pt-2 gap-1"
+    >
       {Array.from({ length: BAR_COUNT }).map((_, idx) => (
         <div
           key={idx}

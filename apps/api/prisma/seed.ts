@@ -21,7 +21,14 @@ async function main() {
     END $$;
 
     DO $$ BEGIN
-      CREATE TYPE "ProductType" AS ENUM ('UI_KIT', 'CHEATSHEET_HIGH_LEVEL', 'CHEATSHEET_LOW_LEVEL', 'CONSULTATION_AUDIT');
+      CREATE TYPE "ProductType" AS ENUM (
+        'UI_KIT',
+        'APP_TEMPLATE',
+        'DICTIONARY',
+        'CHEATSHEET_HIGH_LEVEL',
+        'CHEATSHEET_LOW_LEVEL',
+        'CONSULTATION_AUDIT'
+      );
     EXCEPTION WHEN duplicate_object THEN null;
     END $$;
 
@@ -32,6 +39,16 @@ async function main() {
 
     DO $$ BEGIN
       CREATE TYPE "MilestoneStatus" AS ENUM ('PENDING', 'IN_PROGRESS', 'COMPLETED');
+    EXCEPTION WHEN duplicate_object THEN null;
+    END $$;
+
+    DO $$ BEGIN
+      CREATE TYPE "WalletTxType" AS ENUM ('DEPOSIT', 'PURCHASE', 'REFUND');
+    EXCEPTION WHEN duplicate_object THEN null;
+    END $$;
+
+    DO $$ BEGIN
+      CREATE TYPE "WalletTxStatus" AS ENUM ('PENDING', 'COMPLETED', 'FAILED', 'CANCELLED');
     EXCEPTION WHEN duplicate_object THEN null;
     END $$;
 
@@ -61,9 +78,14 @@ async function main() {
       "features" JSONB NOT NULL DEFAULT '[]',
       "artifactKey" TEXT NOT NULL DEFAULT '',
       "isActive" BOOLEAN NOT NULL DEFAULT true,
+      "stripeProductId" TEXT,
+      "stripePriceId" TEXT,
       "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE "Product" ADD COLUMN IF NOT EXISTS "stripeProductId" TEXT;
+    ALTER TABLE "Product" ADD COLUMN IF NOT EXISTS "stripePriceId" TEXT;
 
     CREATE TABLE IF NOT EXISTS "Purchase" (
       "id" TEXT PRIMARY KEY,
@@ -72,9 +94,14 @@ async function main() {
       "amountUsd" DOUBLE PRECISION NOT NULL,
       "status" "OrderStatus" NOT NULL DEFAULT 'PENDING',
       "downloadUrl" TEXT,
+      "stripeSessionId" TEXT,
+      "stripePaymentIntentId" TEXT,
       "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
       "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+
+    ALTER TABLE "Purchase" ADD COLUMN IF NOT EXISTS "stripeSessionId" TEXT;
+    ALTER TABLE "Purchase" ADD COLUMN IF NOT EXISTS "stripePaymentIntentId" TEXT;
 
     CREATE TABLE IF NOT EXISTS "CustomOrder" (
       "id" TEXT PRIMARY KEY,
@@ -140,9 +167,87 @@ async function main() {
       "expiresAt" TIMESTAMP(3) NOT NULL,
       "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS "Wallet" (
+      "id" TEXT PRIMARY KEY,
+      "userId" TEXT UNIQUE NOT NULL REFERENCES "User"("id") ON DELETE CASCADE,
+      "balanceCents" INTEGER NOT NULL DEFAULT 0,
+      "lifetimeDepositedCents" INTEGER NOT NULL DEFAULT 0,
+      "lifetimeSpentCents" INTEGER NOT NULL DEFAULT 0,
+      "currency" TEXT NOT NULL DEFAULT 'USD',
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS "WalletTransaction" (
+      "id" TEXT PRIMARY KEY,
+      "walletId" TEXT NOT NULL REFERENCES "Wallet"("id") ON DELETE CASCADE,
+      "type" "WalletTxType" NOT NULL,
+      "status" "WalletTxStatus" NOT NULL DEFAULT 'PENDING',
+      "amountCents" INTEGER NOT NULL,
+      "balanceAfterCents" INTEGER,
+      "provider" TEXT NOT NULL DEFAULT 'WALLET',
+      "stripeSessionId" TEXT UNIQUE,
+      "stripePaymentIntentId" TEXT UNIQUE,
+      "idempotencyKey" TEXT UNIQUE,
+      "purchaseId" TEXT,
+      "description" TEXT NOT NULL,
+      "metadata" JSONB NOT NULL DEFAULT '{}',
+      "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS "WalletTransaction_walletId_createdAt_idx"
+      ON "WalletTransaction" ("walletId", "createdAt");
   `);
 
+  // Ensure new enum values exist on pre-existing PostgreSQL databases in autocommit mode
+  await pool.query(`ALTER TYPE "ProductType" ADD VALUE IF NOT EXISTS 'APP_TEMPLATE';`);
+  await pool.query(`ALTER TYPE "ProductType" ADD VALUE IF NOT EXISTS 'DICTIONARY';`);
+
   console.log('[Seed] 1. Seeding studio Products (Static SSG Catalog)...');
+  const isLiveStripe = Boolean(process.env.STRIPE_SECRET_KEY?.trim().startsWith('sk_live_'));
+  const STRIPE_CATALOG_MAP = {
+    'sovereign-saas-platform': {
+      productId: 'prod_VmQw0XsF2FV2dQ',
+      livePriceId: 'price_1UksxNAO0QOuUrzTTmb94Twc',
+      sandboxPriceId: 'price_1Uks56AR44Rp25io0VbEcxBY',
+    },
+    'high-performance-storefront': {
+      productId: 'prod_VmQxymUSlLB2oD',
+      livePriceId: 'price_1UksxMAO0QOuUrzTvlw3cK1f',
+      sandboxPriceId: 'price_1Uks5FAR44Rp25iop0HmNOh0',
+    },
+    'modular-ui-kit': {
+      productId: 'prod_VmQxFwefZ9K7n9',
+      livePriceId: 'price_1UksxMAO0QOuUrzTDjax4zUG',
+      sandboxPriceId: 'price_1Uks5GAR44Rp25ioM2AnLEJV',
+    },
+    'architectural-dictionary': {
+      productId: 'prod_VmQxDgqvy9DNUo',
+      livePriceId: 'price_1UksxMAO0QOuUrzTUIeViJZj',
+      sandboxPriceId: 'price_1Uks5HAR44Rp25ione5ogA7T',
+    },
+    'architecture-cheatsheets': {
+      productId: 'prod_VmQxQTNfKkVg02',
+      livePriceId: 'price_1UksxMAO0QOuUrzT24TZBoJv',
+      sandboxPriceId: 'price_1Uks5IAR44Rp25iomvndpo0q',
+    },
+    'architecture-audit-consultation': {
+      productId: 'prod_VmQxTheBL1bd2L',
+      livePriceId: 'price_1UksxMAO0QOuUrzTzrKyul8u',
+      sandboxPriceId: 'price_1Uks5JAR44Rp25ioVYOOOnGq',
+    },
+  } as const;
+
+  const getStripeRefs = (slug: keyof typeof STRIPE_CATALOG_MAP) => {
+    const entry = STRIPE_CATALOG_MAP[slug];
+    return {
+      stripeProductId: entry.productId,
+      stripePriceId: isLiveStripe ? entry.livePriceId : entry.sandboxPriceId,
+    };
+  };
+
   await prisma.product.upsert({
     where: { slug: 'modular-ui-kit' },
     update: {
@@ -165,6 +270,7 @@ async function main() {
       ],
       artifactKey: 'modular-ui-kit.zip',
       isActive: true,
+      ...getStripeRefs('modular-ui-kit'),
     },
     create: {
       id: '4a9b2c3d-1111-4aaa-bbbb-000000000001',
@@ -188,6 +294,7 @@ async function main() {
       ],
       artifactKey: 'modular-ui-kit.zip',
       isActive: true,
+      ...getStripeRefs('modular-ui-kit'),
     },
   });
 
@@ -213,6 +320,7 @@ async function main() {
       ],
       artifactKey: 'architecture-cheatsheets.zip',
       isActive: true,
+      ...getStripeRefs('architecture-cheatsheets'),
     },
     create: {
       id: '4a9b2c3d-2222-4aaa-bbbb-000000000002',
@@ -236,6 +344,7 @@ async function main() {
       ],
       artifactKey: 'architecture-cheatsheets.zip',
       isActive: true,
+      ...getStripeRefs('architecture-cheatsheets'),
     },
   });
 
@@ -282,6 +391,206 @@ async function main() {
       ],
       artifactKey: 'consultation-audit.pdf',
       isActive: true,
+    },
+  });
+
+  await prisma.product.upsert({
+    where: { slug: 'architecture-audit-consultation' },
+    update: {
+      title: 'Full-Cycle Architecture Audit & Consultation',
+      type: 'CONSULTATION_AUDIT',
+      priceUsd: 299.0,
+      description:
+        '3-hour private technical session with Induktr principal systems engineers. Deep profiling of query plans, state bottlenecks, edge caches, and step-by-step remediation roadmap.',
+      tier: 'TIER 04 / ENGINEERING CONSULTATION',
+      badge: '1-ON-1 / 3H',
+      version: 'Live Session',
+      fileSize: 'Full Audit Report',
+      componentCount: 1,
+      features: [
+        'Query Plan Profiling',
+        'Bottleneck Elimination',
+        'Zero-Mock Transition',
+        'Executive Roadmap',
+      ],
+      artifactKey: 'architecture-audit-consultation.pdf',
+      isActive: true,
+      ...getStripeRefs('architecture-audit-consultation'),
+    },
+    create: {
+      id: '4a9b2c3d-5555-4aaa-bbbb-000000000005',
+      slug: 'architecture-audit-consultation',
+      title: 'Full-Cycle Architecture Audit & Consultation',
+      type: 'CONSULTATION_AUDIT',
+      priceUsd: 299.0,
+      description:
+        '3-hour private technical session with Induktr principal systems engineers. Deep profiling of query plans, state bottlenecks, edge caches, and step-by-step remediation roadmap.',
+      tier: 'TIER 04 / ENGINEERING CONSULTATION',
+      badge: '1-ON-1 / 3H',
+      version: 'Live Session',
+      fileSize: 'Full Audit Report',
+      componentCount: 1,
+      features: [
+        'Query Plan Profiling',
+        'Bottleneck Elimination',
+        'Zero-Mock Transition',
+        'Executive Roadmap',
+      ],
+      artifactKey: 'architecture-audit-consultation.pdf',
+      isActive: true,
+      ...getStripeRefs('architecture-audit-consultation'),
+    },
+  });
+
+  await prisma.product.upsert({
+    where: { slug: 'sovereign-saas-platform' },
+    update: {
+      title: 'Sovereign SaaS Starter Platform',
+      type: 'APP_TEMPLATE',
+      priceUsd: 249.0,
+      description:
+        'Production-ready turnkey SaaS platform with multi-tenant RBAC, Neon PostgreSQL, Bun Elysia edge runtime, and Tailwind v4. Deploy within 5 minutes with zero cloud vendor lock-in.',
+      tier: 'TIER 01 / TURNKEY FULL-STACK APP',
+      badge: 'REPO + DEPLOY',
+      version: 'v2.4',
+      fileSize: '48.2 MB',
+      componentCount: 52,
+      features: [
+        'Next.js 15 & Bun edge runtime',
+        'Neon PostgreSQL & Prisma schema',
+        'Multi-tenant RBAC & session guards',
+        'Tailwind v4 OKLCH token pipeline',
+        'HMAC Auth & Stripe Wallet billing',
+        'Commercial license included',
+      ],
+      artifactKey: 'sovereign-saas-platform.zip',
+      isActive: true,
+      ...getStripeRefs('sovereign-saas-platform'),
+    },
+    create: {
+      id: '4a9b2c3d-6666-4aaa-bbbb-000000000006',
+      slug: 'sovereign-saas-platform',
+      title: 'Sovereign SaaS Starter Platform',
+      type: 'APP_TEMPLATE',
+      priceUsd: 249.0,
+      description:
+        'Production-ready turnkey SaaS platform with multi-tenant RBAC, Neon PostgreSQL, Bun Elysia edge runtime, and Tailwind v4. Deploy within 5 minutes with zero cloud vendor lock-in.',
+      tier: 'TIER 01 / TURNKEY FULL-STACK APP',
+      badge: 'REPO + DEPLOY',
+      version: 'v2.4',
+      fileSize: '48.2 MB',
+      componentCount: 52,
+      features: [
+        'Next.js 15 & Bun edge runtime',
+        'Neon PostgreSQL & Prisma schema',
+        'Multi-tenant RBAC & session guards',
+        'Tailwind v4 OKLCH token pipeline',
+        'HMAC Auth & Stripe Wallet billing',
+        'Commercial license included',
+      ],
+      artifactKey: 'sovereign-saas-platform.zip',
+      isActive: true,
+      ...getStripeRefs('sovereign-saas-platform'),
+    },
+  });
+
+  await prisma.product.upsert({
+    where: { slug: 'high-performance-storefront' },
+    update: {
+      title: 'High-Performance Headless Storefront',
+      type: 'APP_TEMPLATE',
+      priceUsd: 199.0,
+      description:
+        'Sub-15ms edge commerce engine with sub-second LCP, optimistic local cart, and Stripe/Wallet/Telegram checkout. Engineered for high conversion rates and zero hydration overhead.',
+      tier: 'TIER 01 / E-COMMERCE ENGINE',
+      badge: 'REACT + COMMERCE',
+      version: 'v3.1',
+      fileSize: '36.4 MB',
+      componentCount: 38,
+      features: [
+        'Sub-second LCP edge rendering',
+        'Optimistic local cart & state sync',
+        'Stripe Wallet & Telegram Stars checkout',
+        'Zero hydration drift architecture',
+        'Commercial license included',
+      ],
+      artifactKey: 'high-performance-storefront.zip',
+      isActive: true,
+      ...getStripeRefs('high-performance-storefront'),
+    },
+    create: {
+      id: '4a9b2c3d-4444-4aaa-bbbb-000000000004',
+      slug: 'high-performance-storefront',
+      title: 'High-Performance Headless Storefront',
+      type: 'APP_TEMPLATE',
+      priceUsd: 199.0,
+      description:
+        'Sub-15ms edge commerce engine with sub-second LCP, optimistic local cart, and Stripe/Wallet/Telegram checkout. Engineered for high conversion rates and zero hydration overhead.',
+      tier: 'TIER 01 / E-COMMERCE ENGINE',
+      badge: 'REACT + COMMERCE',
+      version: 'v3.1',
+      fileSize: '36.4 MB',
+      componentCount: 38,
+      features: [
+        'Sub-second LCP edge rendering',
+        'Optimistic local cart & state sync',
+        'Stripe Wallet & Telegram Stars checkout',
+        'Zero hydration drift architecture',
+        'Commercial license included',
+      ],
+      artifactKey: 'high-performance-storefront.zip',
+      isActive: true,
+      ...getStripeRefs('high-performance-storefront'),
+    },
+  });
+
+  await prisma.product.upsert({
+    where: { slug: 'architectural-dictionary' },
+    update: {
+      title: 'Induktr Architectural Dictionary',
+      type: 'DICTIONARY',
+      priceUsd: 39.0,
+      description:
+        'Induktr Studio engineering terminology & patterns dictionary. Canonical definitions across distributed consensus, V8 memory semantics, FSD 2.1, and cryptographic boundaries.',
+      tier: 'TIER 02 / ENGINEERING LEXICON',
+      badge: 'MDX + JSON',
+      version: 'v1.2',
+      fileSize: '6.4 MB',
+      componentCount: 140,
+      features: [
+        '140+ canonical engineering terms & patterns',
+        'Distributed consensus & idempotency lexicon',
+        'V8 memory & runtime semantics glossary',
+        'FSD 2.1 & clean boundary definitions',
+        'Searchable MDX & JSON knowledge bundle',
+      ],
+      artifactKey: 'architectural-dictionary.zip',
+      isActive: true,
+      ...getStripeRefs('architectural-dictionary'),
+    },
+    create: {
+      id: '4a9b2c3d-7777-4aaa-bbbb-000000000007',
+      slug: 'architectural-dictionary',
+      title: 'Induktr Architectural Dictionary',
+      type: 'DICTIONARY',
+      priceUsd: 39.0,
+      description:
+        'Induktr Studio engineering terminology & patterns dictionary. Canonical definitions across distributed consensus, V8 memory semantics, FSD 2.1, and cryptographic boundaries.',
+      tier: 'TIER 02 / ENGINEERING LEXICON',
+      badge: 'MDX + JSON',
+      version: 'v1.2',
+      fileSize: '6.4 MB',
+      componentCount: 140,
+      features: [
+        '140+ canonical engineering terms & patterns',
+        'Distributed consensus & idempotency lexicon',
+        'V8 memory & runtime semantics glossary',
+        'FSD 2.1 & clean boundary definitions',
+        'Searchable MDX & JSON knowledge bundle',
+      ],
+      artifactKey: 'architectural-dictionary.zip',
+      isActive: true,
+      ...getStripeRefs('architectural-dictionary'),
     },
   });
 
@@ -406,6 +715,45 @@ async function main() {
       recentLog: '[14:32:11] event.dispatched order.paid → 2 targets',
       sortOrder: 3,
       isActive: true,
+    },
+  });
+
+  console.log('[Seed] 3. Seeding founder User and zero-balance Wallet...');
+  const founderUserId = 'c3d79e60-9ff1-4a7b-a367-27b596dbcf41';
+  let founderUser = await prisma.user.findFirst({
+    where: {
+      OR: [
+        { id: founderUserId },
+        { telegramId: '123456789' },
+        { email: 'alex@orbit.build' },
+      ],
+    },
+  });
+
+  if (!founderUser) {
+    founderUser = await prisma.user.upsert({
+      where: { id: founderUserId },
+      update: {},
+      create: {
+        id: founderUserId,
+        telegramId: '123456789',
+        username: 'alexmorgan',
+        firstName: 'Alex Morgan',
+        email: 'alex@orbit.build',
+        role: 'CLIENT',
+      },
+    });
+  }
+
+  await prisma.wallet.upsert({
+    where: { userId: founderUser.id },
+    update: {},
+    create: {
+      userId: founderUser.id,
+      balanceCents: 0,
+      lifetimeDepositedCents: 0,
+      lifetimeSpentCents: 0,
+      currency: 'USD',
     },
   });
 

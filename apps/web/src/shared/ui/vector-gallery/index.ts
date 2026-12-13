@@ -1,4 +1,13 @@
-export { VectorGallery, type VectorGalleryProps } from './vector-gallery';
+export {
+  VectorGallery,
+} from './vector-gallery';
+export {
+  createVectorGalleryStore,
+  type VectorGalleryStore,
+  type VectorGalleryState,
+  type VectorGalleryCoords,
+  type VectorGalleryStoreOptions,
+} from './vector-gallery-store';
 export {
   type AffineMatrix,
   type Point2D,
@@ -30,3 +39,5 @@ export {
   toCSSMatrix,
   isAffineMatrixEqual,
 } from '../../lib/math/affine-matrix';
+
+export * from "@induktr/contracts";

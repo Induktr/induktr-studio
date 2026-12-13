@@ -145,6 +145,35 @@ exports.Prisma.UserScalarFieldEnum = {
   updatedAt: 'updatedAt'
 };
 
+exports.Prisma.WalletScalarFieldEnum = {
+  id: 'id',
+  userId: 'userId',
+  balanceCents: 'balanceCents',
+  lifetimeDepositedCents: 'lifetimeDepositedCents',
+  lifetimeSpentCents: 'lifetimeSpentCents',
+  currency: 'currency',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+};
+
+exports.Prisma.WalletTransactionScalarFieldEnum = {
+  id: 'id',
+  walletId: 'walletId',
+  type: 'type',
+  status: 'status',
+  amountCents: 'amountCents',
+  balanceAfterCents: 'balanceAfterCents',
+  provider: 'provider',
+  stripeSessionId: 'stripeSessionId',
+  stripePaymentIntentId: 'stripePaymentIntentId',
+  idempotencyKey: 'idempotencyKey',
+  purchaseId: 'purchaseId',
+  description: 'description',
+  metadata: 'metadata',
+  createdAt: 'createdAt',
+  updatedAt: 'updatedAt'
+};
+
 exports.Prisma.ProductScalarFieldEnum = {
   id: 'id',
   slug: 'slug',
@@ -160,6 +189,8 @@ exports.Prisma.ProductScalarFieldEnum = {
   features: 'features',
   artifactKey: 'artifactKey',
   isActive: 'isActive',
+  stripeProductId: 'stripeProductId',
+  stripePriceId: 'stripePriceId',
   createdAt: 'createdAt',
   updatedAt: 'updatedAt'
 };
@@ -171,6 +202,8 @@ exports.Prisma.PurchaseScalarFieldEnum = {
   amountUsd: 'amountUsd',
   status: 'status',
   downloadUrl: 'downloadUrl',
+  stripeSessionId: 'stripeSessionId',
+  stripePaymentIntentId: 'stripePaymentIntentId',
   createdAt: 'createdAt',
   updatedAt: 'updatedAt'
 };
@@ -278,8 +311,23 @@ exports.UserRole = exports.$Enums.UserRole = {
   ADMIN: 'ADMIN'
 };
 
+exports.WalletTxType = exports.$Enums.WalletTxType = {
+  DEPOSIT: 'DEPOSIT',
+  PURCHASE: 'PURCHASE',
+  REFUND: 'REFUND'
+};
+
+exports.WalletTxStatus = exports.$Enums.WalletTxStatus = {
+  PENDING: 'PENDING',
+  COMPLETED: 'COMPLETED',
+  FAILED: 'FAILED',
+  CANCELLED: 'CANCELLED'
+};
+
 exports.ProductType = exports.$Enums.ProductType = {
   UI_KIT: 'UI_KIT',
+  APP_TEMPLATE: 'APP_TEMPLATE',
+  DICTIONARY: 'DICTIONARY',
   CHEATSHEET_HIGH_LEVEL: 'CHEATSHEET_HIGH_LEVEL',
   CHEATSHEET_LOW_LEVEL: 'CHEATSHEET_LOW_LEVEL',
   CONSULTATION_AUDIT: 'CONSULTATION_AUDIT'
@@ -301,6 +349,8 @@ exports.MilestoneStatus = exports.$Enums.MilestoneStatus = {
 exports.Prisma.ModelName = {
   Lead: 'Lead',
   User: 'User',
+  Wallet: 'Wallet',
+  WalletTransaction: 'WalletTransaction',
   Product: 'Product',
   Purchase: 'Purchase',
   CustomOrder: 'CustomOrder',

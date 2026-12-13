@@ -4,6 +4,7 @@ import { authReducer } from './auth-slice';
 import { leadReducer } from './lead-slice';
 import { navigationReducer } from './navigation-slice';
 import { i18nReducer } from './i18n-slice';
+import { paymentSyncReducer } from './payment-sync-slice';
 
 export const store = configureStore({
   reducer: {
@@ -11,6 +12,7 @@ export const store = configureStore({
     lead: leadReducer,
     navigation: navigationReducer,
     i18n: i18nReducer,
+    paymentSync: paymentSyncReducer,
   },
   devTools: import.meta.env.DEV,
 });

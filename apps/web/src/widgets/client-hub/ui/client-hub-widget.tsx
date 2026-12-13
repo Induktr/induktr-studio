@@ -1,11 +1,69 @@
-import { type FC, useState } from 'react';
-import { useQuery } from 'urql';
+import { type FC, type FormEvent, useEffect, useId, useRef, useState } from 'react';
+import { useMutation, useQuery } from 'urql';
+import type {
+  PurchaseResponse,
+  StripeCheckoutSessionResponse,
+  WalletSummary,
+  WalletTransactionResponse,
+} from '@induktr/contracts';
 import { useAppDispatch, useAppSelector } from '@/app/store';
 import { logout } from '@/app/store/auth-slice';
 import { setActiveTab } from '@/app/store/navigation-slice';
-import { GET_ME_QUERY, GET_MY_PURCHASES_QUERY, GET_MY_ORDERS_QUERY } from '@/shared/api/operations';
+import {
+  CREATE_STRIPE_TOPUP_MUTATION,
+  GET_ME_QUERY,
+  GET_MY_ORDERS_QUERY,
+  GET_MY_PURCHASES_QUERY,
+  GET_MY_WALLET_QUERY,
+  SYNC_DIRECT_STRIPE_PURCHASE_MUTATION,
+  SYNC_STRIPE_TOPUP_MUTATION,
+} from '@/shared/api/operations';
 import { useAbortController } from '@/shared/lib/async';
+import { usePaymentStateSync } from '@/features/payment-sync';
+import { buildStripeDashboardTxUrl, getStripeClient } from '@/shared/lib/stripe';
 import { useClientHubSectionQueryState, type ClientHubSection, type AppTab } from '@/shared/lib/url';
+
+const DEPOSIT_PRESETS_USD = [29, 100, 250] as const;
+
+function formatUsdFromCents(cents: number): string {
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `idemp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function resolveSafeStripeCheckoutUrl(rawUrl: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const parsed = new URL(rawUrl, window.location.origin);
+    const isStripeHost =
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'checkout.stripe.com' || parsed.hostname.endsWith('.stripe.com'));
+    const isSameOrigin = parsed.origin === window.location.origin;
+    if (!isStripeHost && !isSameOrigin) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function validateDepositAmount(rawValue: string): { amountUsd: number | null; error: string | null } {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    return { amountUsd: null, error: 'Enter a USD amount between $5 and $10,000.' };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 5 || parsed > 10000) {
+    return { amountUsd: null, error: 'Deposit must be between $5.00 and $10,000.00 USD.' };
+  }
+  return { amountUsd: Math.round(parsed * 100) / 100, error: null };
+}
 
 interface ClientHubProps {
   readonly onNavigateToAuth?: () => void;
@@ -28,6 +86,8 @@ interface PurchaseItem {
   amountUsd: number;
   status: string;
   downloadUrl?: string | null;
+  stripeSessionId?: string | null;
+  stripePaymentIntentId?: string | null;
   createdAt: string;
   product?: {
     id: string;
@@ -56,12 +116,59 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
 
   const [activeMiniTab, setActiveMiniTab] = useState<'assets' | 'project' | 'support' | 'billing'>('assets');
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
+  const [depositAmountInput, setDepositAmountInput] = useState('100');
+  const [depositTouched, setDepositTouched] = useState(false);
+  const [depositInputError, setDepositInputError] = useState<string | null>(null);
+  const [isDepositSubmitting, setIsDepositSubmitting] = useState(false);
+  const [stripeBanner, setStripeBanner] = useState<{
+    kind: 'success' | 'info' | 'error';
+    message: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('stripe_status') === 'cancelled') {
+      return {
+        kind: 'info',
+        message: 'Stripe top-up checkout was cancelled. No funds were charged.',
+      };
+    }
+    return null;
+  });
+
+  const depositInputId = useId();
+  const depositHintId = useId();
+  const depositErrorId = useId();
+  const syncedSessionRef = useRef<string | null>(null);
 
   const [{ data: meData }] = useQuery({ query: GET_ME_QUERY, pause: !auth.isAuthenticated });
-  const [{ data: purchasesData }] = useQuery({ query: GET_MY_PURCHASES_QUERY, pause: !auth.isAuthenticated });
-  const [{ data: ordersData }] = useQuery({ query: GET_MY_ORDERS_QUERY, pause: !auth.isAuthenticated });
+  const [{ data: purchasesData }, reexecutePurchases] = useQuery({
+    query: GET_MY_PURCHASES_QUERY,
+    pause: !auth.isAuthenticated,
+    requestPolicy: 'cache-and-network',
+  });
+  const [{ data: ordersData }] = useQuery({
+    query: GET_MY_ORDERS_QUERY,
+    pause: !auth.isAuthenticated,
+    requestPolicy: 'cache-and-network',
+  });
+  const [{ data: walletData }, reexecuteWallet] = useQuery<{ myWallet: WalletSummary | null }>({
+    query: GET_MY_WALLET_QUERY,
+    pause: !auth.isAuthenticated,
+    requestPolicy: 'cache-and-network',
+  });
+
+  const [, executeCreateStripeTopUp] = useMutation<{
+    createStripeTopUpSession: StripeCheckoutSessionResponse;
+  }>(CREATE_STRIPE_TOPUP_MUTATION);
+  const [, executeSyncStripeTopUp] = useMutation<{
+    syncStripeTopUpSession: WalletSummary;
+  }>(SYNC_STRIPE_TOPUP_MUTATION);
+  const [, executeSyncDirectStripePurchase] = useMutation<{
+    syncDirectStripePurchase: PurchaseResponse;
+  }>(SYNC_DIRECT_STRIPE_PURCHASE_MUTATION);
 
   const activeUser = auth.user || meData?.me;
+  const activeUserId = activeUser?.id ?? null;
   const userRole = activeUser?.role || 'CLIENT';
   const userUsername = activeUser?.username || '';
   const userFirstName = activeUser?.firstName || '';
@@ -90,7 +197,269 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
   const milestones: MilestoneItem[] = activeOrder?.milestones ?? [];
   const completedMilestonesCount = milestones.filter((m) => m.status === 'COMPLETED').length;
 
+  // Zero-mock PostgreSQL boundary: Real wallet & ledger only
+  const {
+    snapshot: paymentSyncSnapshot,
+    syncStatus: paymentSyncStatus,
+    lastSyncedAt: paymentLastSyncedAt,
+    driftCents: paymentDriftCents,
+    settledNowCount: paymentSettledNowCount,
+    syncNow: syncPaymentStateNow,
+  } = usePaymentStateSync({
+    userId: activeUserId,
+    enabled: Boolean(auth.isAuthenticated && activeUserId),
+    onReconciled: (freshSnapshot) => {
+      if (freshSnapshot.settledNowCount > 0) {
+        reexecuteWallet({ requestPolicy: 'network-only' });
+        reexecutePurchases({ requestPolicy: 'network-only' });
+      }
+    },
+  });
+
+  const queryWallet = walletData?.myWallet ?? null;
+  const syncedWallet = paymentSyncSnapshot?.wallet ?? null;
+  const wallet = (() => {
+    if (queryWallet && syncedWallet) {
+      const queryUpdated = Date.parse(queryWallet.updatedAt || '');
+      const syncedUpdated = Date.parse(syncedWallet.updatedAt || '');
+      if (
+        !Number.isNaN(syncedUpdated) &&
+        (Number.isNaN(queryUpdated) || syncedUpdated >= queryUpdated)
+      ) {
+        return syncedWallet;
+      }
+      return queryWallet;
+    }
+    return queryWallet ?? syncedWallet;
+  })();
+  const walletBalanceCents = wallet?.balanceCents ?? 0;
+  const lifetimeDepositedCents = wallet?.lifetimeDepositedCents ?? 0;
+  const lifetimeSpentCents = wallet?.lifetimeSpentCents ?? 0;
+  const walletTransactions: WalletTransactionResponse[] = wallet?.transactions ?? [];
+
+  const txByPurchaseId = new Map<string, WalletTransactionResponse>();
+  for (const tx of walletTransactions) {
+    if (tx.purchaseId) {
+      txByPurchaseId.set(tx.purchaseId, tx);
+    }
+  }
+
+  const unlinkedPurchases = rawPurchases.filter((p) => !txByPurchaseId.has(p.id));
+  const totalAssetSpendCents =
+    paymentSyncSnapshot?.totalSettledSpendCents ??
+    lifetimeSpentCents +
+      unlinkedPurchases
+        .filter((p) => p.status === 'PAID' || p.status === 'DELIVERED')
+        .reduce((sum, p) => sum + Math.round((p.amountUsd || 0) * 100), 0);
+
+  const ledgerEntries = [
+    ...walletTransactions.map((tx) => ({
+      kind: 'wallet' as const,
+      id: tx.id,
+      createdAt: tx.createdAt,
+      tx,
+    })),
+    ...unlinkedPurchases.map((purchase) => ({
+      kind: 'direct-purchase' as const,
+      id: `purchase-${purchase.id}`,
+      createdAt: purchase.createdAt,
+      purchase,
+    })),
+  ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+  const renderPurchaseTransactionMeta = (purchase: PurchaseItem) => {
+    const linkedTx = txByPurchaseId.get(purchase.id) ?? null;
+    if (!linkedTx && !purchase.stripePaymentIntentId && !purchase.stripeSessionId) return null;
+
+    const paymentStatus = purchase.status === 'COMPLETED' ? 'PAID' : purchase.status || 'PAID';
+    const paymentProvider = linkedTx?.provider?.toUpperCase() || 'STRIPE';
+    const stripePaymentIntentId = linkedTx?.stripePaymentIntentId || purchase.stripePaymentIntentId || null;
+    const stripeSessionId = linkedTx?.stripeSessionId || purchase.stripeSessionId || null;
+    const stripeTxHash = stripePaymentIntentId || stripeSessionId || null;
+    const txDisplayId = stripeTxHash || linkedTx?.id || purchase.id;
+    const stripeDashboardUrl = buildStripeDashboardTxUrl({
+      stripePaymentIntentId,
+      stripeSessionId,
+    });
+
+    return (
+      <div className="mono text-[0.65rem] text-text-tertiary mt-1 flex items-center gap-2 flex-wrap">
+        <span className="px-1.5 py-0.5 rounded bg-green-500/10 border border-green-500/20 text-accent-green font-bold">
+          {`${paymentStatus} · ${paymentProvider}`}
+        </span>
+        <span className="text-text-secondary break-all">{`TX: ${txDisplayId}`}</span>
+        {stripeDashboardUrl && (
+          <a
+            href={stripeDashboardUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Stripe Dashboard ↗ (${stripeTxHash ?? linkedTx?.id ?? purchase.id})`}
+            className="text-accent-cyan hover:underline font-bold inline-flex items-center gap-1"
+          >
+            Stripe Dashboard ↗
+          </a>
+        )}
+      </div>
+    );
+  };
+
   const downloadAbort = useAbortController();
+  const stripeDepositAbort = useAbortController();
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !auth.isAuthenticated) return undefined;
+    const params = new URLSearchParams(window.location.search);
+    const stripeStatus = params.get('stripe_status');
+    const sessionId = params.get('session_id');
+
+    if (stripeStatus === 'success' && sessionId && syncedSessionRef.current !== sessionId) {
+      syncedSessionRef.current = sessionId;
+      const controller = new AbortController();
+
+      void (async () => {
+        try {
+          const res = await executeSyncStripeTopUp({ sessionId });
+          if (controller.signal.aborted) return;
+
+          if (res.error || !res.data?.syncStripeTopUpSession) {
+            throw new Error(res.error?.message || 'Unable to verify Stripe checkout session.');
+          }
+
+          const synced = res.data.syncStripeTopUpSession;
+          setStripeBanner({
+            kind: 'success',
+            message: `Verified Stripe deposit settled. Current Prepaid Store Credits Balance: ${formatUsdFromCents(
+              synced.balanceCents,
+            )}.`,
+          });
+          reexecuteWallet({ requestPolicy: 'network-only' });
+          reexecutePurchases({ requestPolicy: 'network-only' });
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            setStripeBanner({
+              kind: 'error',
+              message:
+                err instanceof Error ? err.message : 'Stripe settlement verification failed.',
+            });
+          }
+        }
+      })();
+
+      return () => {
+        controller.abort();
+      };
+    }
+
+    if (stripeStatus === 'direct_success' && sessionId && syncedSessionRef.current !== `direct:${sessionId}`) {
+      syncedSessionRef.current = `direct:${sessionId}`;
+      const purchaseId = params.get('purchase_id') ?? undefined;
+      const controller = new AbortController();
+
+      void (async () => {
+        try {
+          const res = await executeSyncDirectStripePurchase({
+            sessionId,
+            purchaseId,
+          });
+          if (controller.signal.aborted) return;
+
+          if (res.error || !res.data?.syncDirectStripePurchase) {
+            throw new Error(res.error?.message || 'Unable to verify direct Stripe purchase.');
+          }
+
+          const synced = res.data.syncDirectStripePurchase;
+          setStripeBanner({
+            kind: 'success',
+            message: `Direct Stripe payment verified ($${synced.amountUsd.toFixed(2)} USD). Asset unlocked in your hub.`,
+          });
+          reexecutePurchases({ requestPolicy: 'network-only' });
+          reexecuteWallet({ requestPolicy: 'network-only' });
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            setStripeBanner({
+              kind: 'error',
+              message:
+                err instanceof Error ? err.message : 'Direct Stripe payment verification failed.',
+            });
+          }
+        }
+      })();
+
+      return () => {
+        controller.abort();
+      };
+    }
+
+    return undefined;
+  }, [
+    auth.isAuthenticated,
+    executeSyncDirectStripePurchase,
+    executeSyncStripeTopUp,
+    reexecutePurchases,
+    reexecuteWallet,
+  ]);
+
+  const handleStripeDeposit = async (amountUsd: number) => {
+    if (isDepositSubmitting) return;
+    const controller = stripeDepositAbort.renew();
+    setIsDepositSubmitting(true);
+    setStripeBanner({
+      kind: 'info',
+      message: `Creating Stripe checkout session for $${amountUsd.toFixed(2)} USD...`,
+    });
+
+    try {
+      void getStripeClient();
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+      const successUrl = `${origin}/?tab=client-hub&section=billing&stripe_status=success&session_id={CHECKOUT_SESSION_ID}`;
+      const cancelUrl = `${origin}/?tab=client-hub&section=billing&stripe_status=cancelled`;
+
+      const res = await executeCreateStripeTopUp({
+        input: {
+          amountUsd,
+          successUrl,
+          cancelUrl,
+          idempotencyKey: generateIdempotencyKey(),
+        },
+      });
+
+      if (controller.signal.aborted) return;
+
+      if (res.error || !res.data?.createStripeTopUpSession) {
+        throw new Error(res.error?.message || 'Failed to initialize Stripe deposit session.');
+      }
+
+      const safeUrl = resolveSafeStripeCheckoutUrl(res.data.createStripeTopUpSession.checkoutUrl);
+      if (!safeUrl) {
+        throw new Error('Blocked untrusted Stripe checkout redirect origin.');
+      }
+
+      window.location.assign(safeUrl);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setStripeBanner({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Stripe deposit failed.',
+        });
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsDepositSubmitting(false);
+      }
+    }
+  };
+
+  const handleCustomDepositSubmit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setDepositTouched(true);
+    const { amountUsd, error } = validateDepositAmount(depositAmountInput);
+    if (error || amountUsd === null) {
+      setDepositInputError(error ?? 'Invalid deposit amount.');
+      return;
+    }
+    setDepositInputError(null);
+    void handleStripeDeposit(amountUsd);
+  };
 
   const handleDownload = (assetSlug: string) => {
     const controller = downloadAbort.renew();
@@ -352,15 +721,16 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
                   ) : (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       {rawPurchases.slice(0, 2).map((p) => (
-                        <div key={p.id} className="card-layer p-4 flex items-center justify-between">
+                        <div key={p.id} className="card-layer p-4 flex items-center justify-between gap-3">
                           <div className="min-w-0">
                             <div className="font-bold text-sm text-text-primary truncate">{p.product?.title || 'Production Asset'}</div>
                             <div className="mono text-[0.68rem] text-text-tertiary">{formatDate(p.createdAt)} · {p.product?.version || 'v1.0'}</div>
+                            {renderPurchaseTransactionMeta(p)}
                           </div>
                           <button
                             type="button"
                             onClick={() => handleDownload(p.product?.slug || 'asset')}
-                            className="mono px-3 py-1.5 rounded border border-border-card text-xs font-bold hover:border-accent-cyan transition-colors"
+                            className="mono px-3 py-1.5 rounded border border-border-card text-xs font-bold hover:border-accent-cyan transition-colors shrink-0"
                           >
                             ⭳
                           </button>
@@ -503,6 +873,7 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
                             <div className="mono text-[0.68rem] text-accent-green font-semibold">
                               ✓ PURCHASED · {formatDate(purchase.createdAt)} · ${purchase.amountUsd} USD
                             </div>
+                            {renderPurchaseTransactionMeta(purchase)}
                           </div>
 
                           <div className="flex justify-between items-center border-t border-border-subtle pt-4">
@@ -624,66 +995,340 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
             )}
 
             {/* ============================================================== */}
-            {/* SECTION 4: BILLING */}
+            {/* SECTION 4: BILLING & PREPAID STORE CREDITS */}
             {/* ============================================================== */}
             {activeSidebar === 'billing' && (
               <div className="flex flex-col gap-6">
                 <div className="flex flex-col gap-2">
                   <div className="mono text-xs text-accent-cyan tracking-wider font-semibold">
-                    04.3 / FINANCIAL SETTLEMENT &amp; INVOICING
+                    04.3 / INDUKTR PREPAID STORE CREDITS &amp; STRIPE SETTLEMENT
                   </div>
-                  <div className="flex justify-between items-center">
+                  <div className="flex justify-between items-center gap-3 flex-wrap">
                     <h2 className="text-3xl font-extrabold tracking-tight m-0 text-text-primary">
-                      Billing &amp; Invoices
+                      Induktr Prepaid Store Credits &amp; Stripe Settlement
                     </h2>
-                    <span className="mono text-[0.65rem] px-2.5 py-1 rounded-full bg-green-500/10 border border-green-500/20 text-accent-green font-bold">
-                      DATA SOURCE: LIVE POSTGRESQL (ZERO MOCK)
-                    </span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="mono text-[0.65rem] px-2.5 py-1 rounded-full bg-green-500/10 border border-green-500/20 text-accent-green font-bold">
+                        DATA SOURCE: LIVE POSTGRESQL (ZERO MOCK)
+                      </span>
+                      <span
+                        data-testid="payment-sync-status-badge"
+                        title={
+                          paymentLastSyncedAt
+                            ? `Last synced: ${paymentLastSyncedAt}${paymentSettledNowCount > 0 ? ` · Settled now: ${paymentSettledNowCount}` : ''}`
+                            : 'Stripe ↔ Postgres ↔ Redux/IDB 3-way reconciliation'
+                        }
+                        className={`mono text-[0.65rem] px-2.5 py-1 rounded-full border font-bold ${
+                          paymentSyncStatus === 'synced'
+                            ? 'bg-green-500/10 border-green-500/25 text-accent-green'
+                            : paymentSyncStatus === 'drift_detected'
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                              : paymentSyncStatus === 'error'
+                                ? 'bg-red-500/10 border-accent-danger/30 text-accent-danger'
+                                : 'bg-sky-500/10 border-sky-500/25 text-accent-cyan'
+                        }`}
+                      >
+                        {paymentSyncStatus === 'reconciling'
+                          ? 'STRIPE ↔ POSTGRES ↔ REDUX/IDB: SYNCING...'
+                          : paymentSyncStatus === 'synced'
+                            ? 'STRIPE ↔ POSTGRES ↔ REDUX/IDB: SYNCED'
+                            : paymentSyncStatus === 'drift_detected'
+                              ? `STRIPE ↔ POSTGRES ↔ REDUX/IDB: DRIFT (${formatUsdFromCents(Math.abs(paymentDriftCents))})`
+                              : paymentSyncStatus === 'error'
+                                ? 'STRIPE ↔ POSTGRES ↔ REDUX/IDB: SYNC ERROR'
+                                : 'STRIPE ↔ POSTGRES ↔ REDUX/IDB: STANDBY'}
+                      </span>
+                      <button
+                        type="button"
+                        aria-disabled={paymentSyncStatus === 'reconciling'}
+                        onClick={() => {
+                          if (paymentSyncStatus === 'reconciling') return;
+                          void (async () => {
+                            await syncPaymentStateNow();
+                            reexecuteWallet({ requestPolicy: 'network-only' });
+                            reexecutePurchases({ requestPolicy: 'network-only' });
+                          })();
+                        }}
+                        className="mono text-[0.65rem] px-2.5 py-1 rounded-full bg-bg-surface border border-border-card text-text-primary font-bold cursor-pointer hover:border-accent-cyan transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-cyan"
+                      >
+                        {paymentSyncStatus === 'reconciling' ? 'Syncing...' : 'Sync Stripe State ↻'}
+                      </button>
+                    </div>
                   </div>
                   <p className="text-text-secondary text-sm m-0">
-                    Cryptographic receipts, transaction settlements, and enterprise statements.
+                    Prepaid Store Credits balance, verified Stripe deposits, and transaction ledger. Non-transferable, non-withdrawable prepaid credits redeemable solely for Induktr Studio digital goods &amp; advisory.
                   </p>
                 </div>
 
-                {/* Financial Summary Cards */}
+                {stripeBanner &&
+                  (stripeBanner.kind === 'error' ? (
+                    <div
+                      role="alert"
+                      aria-live="assertive"
+                      className="mono text-xs px-4 py-3 rounded-lg border bg-red-500/10 border-accent-danger/40 text-accent-danger"
+                    >
+                      {stripeBanner.message}
+                    </div>
+                  ) : (
+                    <output
+                      aria-live="polite"
+                      className={`block mono text-xs px-4 py-3 rounded-lg border ${
+                        stripeBanner.kind === 'success'
+                          ? 'bg-green-500/10 border-accent-green/40 text-accent-green'
+                          : 'bg-sky-500/10 border-accent-cyan/40 text-accent-cyan'
+                      }`}
+                    >
+                      {stripeBanner.message}
+                    </output>
+                  ))}
+
+                {/* Prepaid Store Credits Live Metrics */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
                   <div className="card-layer p-5">
-                    <div className="text-3xl font-extrabold text-accent-cyan">
-                      ${rawPurchases.reduce((acc, cur) => acc + cur.amountUsd, 0)} USD
-                    </div>
-                    <div className="mono text-[0.68rem] text-text-tertiary tracking-wider mt-1">
-                      TOTAL SETTLED VOLUME
-                    </div>
-                  </div>
-
-                  <div className="card-layer p-5">
                     <div className="text-3xl font-extrabold text-accent-green">
-                      {rawPurchases.length}
+                      {formatUsdFromCents(walletBalanceCents)}
                     </div>
                     <div className="mono text-[0.68rem] text-text-tertiary tracking-wider mt-1">
-                      PAID TRANSACTIONS
+                      PREPAID STORE CREDITS BALANCE
                     </div>
                   </div>
 
                   <div className="card-layer p-5">
                     <div className="text-3xl font-extrabold text-accent-cyan">
-                      30 DAYS
+                      {formatUsdFromCents(lifetimeDepositedCents)}
                     </div>
                     <div className="mono text-[0.68rem] text-text-tertiary tracking-wider mt-1">
-                      SESSION EXPIRATION
+                      TOTAL STRIPE DEPOSITS
+                    </div>
+                  </div>
+
+                  <div className="card-layer p-5">
+                    <div className="text-3xl font-extrabold text-text-primary">
+                      {formatUsdFromCents(totalAssetSpendCents)}
+                    </div>
+                    <div className="mono text-[0.68rem] text-text-tertiary tracking-wider mt-1">
+                      TOTAL ASSET SPEND
                     </div>
                   </div>
                 </div>
 
-                {/* Invoices List */}
+                {/* Interactive Deposit via Stripe Panel */}
+                <div className="card-layer p-6 flex flex-col gap-4 border border-sky-500/25">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <div className="mono text-xs text-accent-cyan font-bold tracking-wider">
+                        DEPOSIT VIA STRIPE
+                      </div>
+                      <p className="text-text-secondary text-xs m-0 mt-1">
+                        Fund your Prepaid Store Credits with USD via Stripe Checkout. Credits settle atomically on webhook or return sync and are non-transferable and non-withdrawable.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {DEPOSIT_PRESETS_USD.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          aria-disabled={isDepositSubmitting}
+                          onClick={() => {
+                            if (!isDepositSubmitting) {
+                              void handleStripeDeposit(preset);
+                            }
+                          }}
+                          className="mono px-3.5 py-2 rounded-md bg-bg-surface border border-border-card text-text-primary text-xs font-bold cursor-pointer hover:border-accent-cyan transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-cyan"
+                        >
+                          {`+$${preset}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={handleCustomDepositSubmit}
+                    noValidate
+                    className="flex flex-col sm:flex-row sm:items-end gap-3 border-t border-border-subtle pt-4"
+                  >
+                    <div className="flex flex-col gap-1 flex-1 max-w-xs">
+                      <label
+                        htmlFor={depositInputId}
+                        className="mono text-xs font-bold text-text-secondary"
+                      >
+                        Custom Deposit Amount ($5 – $10,000 USD)
+                      </label>
+                      <input
+                        id={depositInputId}
+                        name="depositAmountUsd"
+                        type="text"
+                        inputMode="decimal"
+                        value={depositAmountInput}
+                        onChange={(e) => {
+                          setDepositAmountInput(e.target.value);
+                          if (depositInputError) {
+                            setDepositInputError(null);
+                          }
+                        }}
+                        onBlur={() => {
+                          setDepositTouched(true);
+                          const { error } = validateDepositAmount(depositAmountInput);
+                          setDepositInputError(error);
+                        }}
+                        aria-invalid={Boolean(depositTouched && depositInputError)}
+                        aria-describedby={`${depositHintId}${depositInputError ? ` ${depositErrorId}` : ''}`}
+                        className="mono px-3 py-2 rounded-md bg-bg-surface border border-border-card text-text-primary text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-cyan"
+                      />
+                      <span id={depositHintId} className="mono text-[0.68rem] text-text-tertiary">
+                        Minimum $5.00 USD, maximum $10,000.00 USD.
+                      </span>
+                      {depositTouched && depositInputError && (
+                        <p id={depositErrorId} role="alert" className="mono text-xs text-accent-danger m-0">
+                          {depositInputError}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      aria-disabled={isDepositSubmitting}
+                      className="mono px-4 py-2.5 rounded-md bg-accent-cyan-solid text-[#071018] font-extrabold text-xs cursor-pointer hover:brightness-110 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-cyan"
+                    >
+                      {isDepositSubmitting ? 'Initializing Stripe...' : 'Deposit via Stripe ↗'}
+                    </button>
+                  </form>
+                </div>
+
+                {/* Store Credits Transaction Ledger */}
                 <div className="card-layer p-6 flex flex-col gap-4">
                   <div className="mono text-xs text-text-tertiary font-bold tracking-wider">
-                    TRANSACTION LEDGER
+                    STORE CREDITS TRANSACTION LEDGER
+                  </div>
+
+                  {ledgerEntries.length === 0 ? (
+                    <div className="py-8 text-center text-text-secondary text-sm">
+                      No credit transactions recorded yet. Deposit via Stripe or acquire an asset with Store Credits to populate your ledger.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col divide-y divide-border-subtle">
+                      {ledgerEntries.map((entry) => {
+                        if (entry.kind === 'direct-purchase') {
+                          const { purchase } = entry;
+                          const amountCents = Math.round((purchase.amountUsd || 0) * 100);
+                          const stripeTxHash =
+                            purchase.stripePaymentIntentId || purchase.stripeSessionId || null;
+                          const txDisplayId = stripeTxHash || purchase.id;
+                          const stripeDashboardUrl = buildStripeDashboardTxUrl({
+                            stripePaymentIntentId: purchase.stripePaymentIntentId,
+                            stripeSessionId: purchase.stripeSessionId,
+                          });
+                          return (
+                            <div key={entry.id} className="py-3.5 flex justify-between items-center gap-4">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-bold text-sm text-text-primary truncate">
+                                    {purchase.product?.title || 'Production Asset'}
+                                  </span>
+                                  <span className="mono text-[0.62rem] px-2 py-0.5 rounded border font-bold text-accent-green border-green-500/30 bg-green-500/10">
+                                    {purchase.status || 'PAID'}
+                                  </span>
+                                </div>
+                                <div className="mono text-[0.68rem] text-text-tertiary mt-0.5 flex items-center gap-2 flex-wrap">
+                                  <span>{`PURCHASE · STRIPE · ${formatDate(purchase.createdAt)}`}</span>
+                                  <span className="text-text-secondary break-all">{`TX: ${txDisplayId}`}</span>
+                                  {stripeDashboardUrl && (
+                                    <a
+                                      href={stripeDashboardUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      aria-label={`Stripe Dashboard ↗ (${stripeTxHash ?? purchase.id})`}
+                                      className="text-accent-cyan hover:underline font-bold inline-flex items-center gap-1"
+                                    >
+                                      Stripe Dashboard ↗
+                                    </a>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="text-end shrink-0">
+                                <div className="font-extrabold text-sm text-text-primary">
+                                  {`-${formatUsdFromCents(amountCents)} USD`}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        const { tx } = entry;
+                        const isDeposit = tx.type === 'DEPOSIT';
+                        const stripeTxHash = tx.stripePaymentIntentId || tx.stripeSessionId || null;
+                        const stripeDashboardUrl = buildStripeDashboardTxUrl({
+                          stripePaymentIntentId: tx.stripePaymentIntentId,
+                          stripeSessionId: tx.stripeSessionId,
+                        });
+                        const statusColor =
+                          tx.status === 'COMPLETED'
+                            ? 'text-accent-green border-green-500/30 bg-green-500/10'
+                            : tx.status === 'PENDING'
+                            ? 'text-accent-cyan border-sky-400/30 bg-sky-400/10'
+                            : 'text-accent-danger border-red-500/30 bg-red-500/10';
+
+                        return (
+                          <div key={tx.id} className="py-3.5 flex justify-between items-center gap-4">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-sm text-text-primary truncate">
+                                  {tx.description}
+                                </span>
+                                <span className={`mono text-[0.62rem] px-2 py-0.5 rounded border font-bold ${statusColor}`}>
+                                  {tx.status}
+                                </span>
+                              </div>
+                              <div className="mono text-[0.68rem] text-text-tertiary mt-0.5 flex items-center gap-2 flex-wrap">
+                                <span>{`${tx.type} · ${tx.provider} · ${formatDate(tx.createdAt)}`}</span>
+                                {stripeTxHash && (
+                                  <span className="text-text-secondary break-all">
+                                    {`TX: ${stripeTxHash}`}
+                                  </span>
+                                )}
+                                {stripeDashboardUrl && (
+                                  <a
+                                    href={stripeDashboardUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    aria-label={`Stripe Dashboard ↗ (${stripeTxHash ?? tx.id})`}
+                                    className="text-accent-cyan hover:underline font-bold inline-flex items-center gap-1"
+                                  >
+                                    Stripe Dashboard ↗
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-end shrink-0">
+                              <div
+                                className={`font-extrabold text-sm ${
+                                  isDeposit ? 'text-accent-green' : 'text-text-primary'
+                                }`}
+                              >
+                                {`${isDeposit ? '+' : '-'}${formatUsdFromCents(tx.amountCents)} USD`}
+                              </div>
+                              {typeof tx.balanceAfterCents === 'number' && (
+                                <div className="mono text-[0.65rem] text-text-tertiary">
+                                  {`BAL: ${formatUsdFromCents(tx.balanceAfterCents)}`}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Direct Asset Invoices List */}
+                <div className="card-layer p-6 flex flex-col gap-4">
+                  <div className="mono text-xs text-text-tertiary font-bold tracking-wider">
+                    ASSET ACQUISITION RECEIPTS ({rawPurchases.length})
                   </div>
 
                   {rawPurchases.length === 0 ? (
-                    <div className="py-8 text-center text-text-secondary text-sm">
-                      No invoices on record. All completed acquisitions will appear here with cryptographic verification.
+                    <div className="py-6 text-center text-text-secondary text-sm">
+                      No asset invoices on record. All completed acquisitions will appear here with cryptographic verification.
                     </div>
                   ) : (
                     <div className="flex flex-col divide-y divide-border-subtle">
@@ -947,12 +1592,56 @@ export const ClientHubWidget: FC<ClientHubProps> = ({ onNavigateToAuth, onNaviga
 
               {activeMiniTab === 'billing' && (
                 <div className="flex flex-col gap-3">
-                  <span className="font-extrabold text-base text-text-primary">Settled Volume</span>
-                  <div className="p-4 rounded-xl bg-bg-card border border-border-subtle flex flex-col gap-1">
-                    <span className="text-2xl font-extrabold text-accent-cyan">
-                      ${rawPurchases.reduce((acc, cur) => acc + cur.amountUsd, 0)}.00 USD
+                  <span className="font-extrabold text-base text-text-primary">
+                    Induktr Prepaid Store Credits
+                  </span>
+                  <p className="mono text-[0.65rem] text-text-tertiary m-0">
+                    Non-transferable, non-withdrawable prepaid credits redeemable solely for Induktr Studio digital goods &amp; advisory.
+                  </p>
+                  <div className="p-4 rounded-xl bg-bg-card border border-border-subtle flex flex-col gap-2">
+                    <span className="text-2xl font-extrabold text-accent-green">
+                      {formatUsdFromCents(walletBalanceCents)}
                     </span>
-                    <span className="mono text-[0.68rem] text-text-tertiary">{rawPurchases.length} transactions</span>
+                    <span className="mono text-[0.68rem] text-text-tertiary">
+                      DEPOSITS: {formatUsdFromCents(lifetimeDepositedCents)} · SPENT:{' '}
+                      {formatUsdFromCents(totalAssetSpendCents)}
+                    </span>
+                    <div className="flex gap-2 mt-1">
+                      {DEPOSIT_PRESETS_USD.map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          aria-disabled={isDepositSubmitting}
+                          onClick={() => {
+                            if (!isDepositSubmitting) {
+                              void handleStripeDeposit(preset);
+                            }
+                          }}
+                          className="mono px-2.5 py-1 rounded bg-bg-surface border border-border-card text-accent-cyan text-[0.68rem] font-bold cursor-pointer"
+                        >
+                          {`+$${preset}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="p-4 rounded-xl bg-bg-card border border-border-subtle flex flex-col gap-2">
+                    <span className="mono text-[0.68rem] text-text-tertiary font-bold">
+                      CREDITS LEDGER ({walletTransactions.length})
+                    </span>
+                    {walletTransactions.length === 0 ? (
+                      <span className="text-xs text-text-secondary">
+                        No credit transactions yet.
+                      </span>
+                    ) : (
+                      walletTransactions.slice(0, 3).map((tx) => (
+                        <div key={tx.id} className="flex justify-between items-center text-xs">
+                          <span className="text-text-primary truncate">{tx.type}</span>
+                          <span className="mono text-accent-cyan font-bold">
+                            {formatUsdFromCents(tx.amountCents)}
+                          </span>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
               )}

@@ -11,6 +11,7 @@ import {
   pickWhiteList,
   safeCycleProofSerialize,
 } from '@induktr/contracts';
+import { Prisma } from '../../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { TelegramService } from '../telegram/telegram.service';
 import type { CreateLeadInput, LeadResponse } from './dto/lead.dto';
@@ -23,10 +24,30 @@ interface CachedLeadRow {
   created_at: number;
 }
 
+interface RawLeadRecord {
+  id: string;
+  name: string;
+  contact: string;
+  budget: string;
+  description: string;
+  status: string;
+  serviceType?: string;
+  referrer?: string | null;
+  createdAt: Date;
+}
+
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    return err.code === 'P2002';
+  }
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === 'P2002';
+}
+
 @Injectable()
 export class LeadService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LeadService.name);
   private db: Database | null = null;
+  private isDestroyed = false;
   private selectCacheStmt: Statement<CachedLeadRow, [string]> | null = null;
   private insertCacheStmt: Statement<void, [string, string, number]> | null = null;
   private deleteExpiredStmt: Statement<void, [number]> | null = null;
@@ -41,10 +62,12 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit(): void {
+    this.isDestroyed = false;
     this.initCache();
   }
 
   onModuleDestroy(): void {
+    this.isDestroyed = true;
     try {
       if (this.selectCacheStmt?.finalize) this.selectCacheStmt.finalize();
       if (this.insertCacheStmt?.finalize) this.insertCacheStmt.finalize();
@@ -121,17 +144,94 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
   }
 
   private writeToL1Cache(key: string, data: LeadResponse): void {
-    if (this.insertCacheStmt) {
-      try {
-        this.pruneCache();
-        this.insertCacheStmt.run(
-          key,
-          safeCycleProofSerialize(data),
-          Date.now(),
+    if (!this.insertCacheStmt || this.isDestroyed) return;
+    try {
+      this.insertCacheStmt.run(
+        key,
+        safeCycleProofSerialize(data),
+        Date.now(),
+      );
+      // Enforce TTL and hard capacity cap immediately after write
+      this.pruneCache();
+    } catch (err) {
+      this.logger.warn(`Failed to write to L1 cache for key ${key}`, err);
+    }
+  }
+
+  private formatLeadRecord(lead: RawLeadRecord): LeadResponse {
+    return LeadResponseSchema.parse({
+      id: lead.id,
+      name: lead.name,
+      contact: lead.contact,
+      budget: lead.budget,
+      description: lead.description,
+      status: lead.status,
+      createdAt: lead.createdAt.toISOString(),
+    });
+  }
+
+  private async recordNotificationAudit(
+    lead: RawLeadRecord,
+    delivered: boolean,
+    attempts: number,
+    errorMessage: string | null,
+  ): Promise<void> {
+    if (!this.prisma.notificationLog) return;
+    try {
+      await this.prisma.notificationLog.create({
+        data: {
+          channel: 'TELEGRAM_LEAD_DISPATCH',
+          recipient: 'STUDIO_LEAD_CHAT',
+          payload: {
+            leadId: lead.id,
+            name: lead.name,
+            contact: lead.contact,
+            budget: lead.budget,
+            serviceType: lead.serviceType ?? 'FULL_CYCLE_ENGINEERING',
+          },
+          delivered,
+          attempts,
+          errorMessage,
+        },
+      });
+    } catch (logErr) {
+      this.logger.warn('Failed to record notification log entry', logErr);
+    }
+  }
+
+  private async dispatchLeadNotification(lead: RawLeadRecord): Promise<void> {
+    if (this.isDestroyed) return;
+    try {
+      const delivered = await this.telegram.sendLeadNotification({
+        id: lead.id,
+        name: lead.name,
+        contact: lead.contact,
+        budget: lead.budget,
+        description: lead.description,
+        serviceType: lead.serviceType ?? 'FULL_CYCLE_ENGINEERING',
+        referrer: lead.referrer ?? undefined,
+      });
+
+      await this.recordNotificationAudit(
+        lead,
+        Boolean(delivered),
+        delivered ? 1 : 3,
+        delivered ? null : 'TELEGRAM_DELIVERY_FAILED_RETRIES_EXHAUSTED',
+      );
+
+      if (!delivered) {
+        this.logger.error(
+          `[HIGH_TICKET_ALERT:NOTIFICATION_FAILURE] Outbound Telegram alert failed for lead ${lead.id} ($${lead.budget}) from ${lead.name} (${lead.contact}). Lead safely stored in PostgreSQL & L1 SQLite for manual intake triage.`,
         );
-      } catch (err) {
-        this.logger.warn(`Failed to write to L1 cache for key ${key}`, err);
       }
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        `[HIGH_TICKET_ALERT:NOTIFICATION_EXCEPTION] Telegram notification threw for lead ${lead.id} ($${lead.budget}): ${errMsg}. Lead is safely preserved in DB & L1 cache.`,
+        err,
+      );
+
+      await this.recordNotificationAudit(lead, false, 1, `EXCEPTION: ${errMsg}`);
     }
   }
 
@@ -160,13 +260,9 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
               this.logger.log(
                 `L1 SQLite cache hit for idempotency key ${input.idempotencyKey}`,
               );
-              return LeadResponseSchema.parse(
-                JSON.parse(cached.lead_json),
-              ) as unknown as LeadResponse;
-            } else {
-              // Expired entry
-              this.pruneCache();
+              return LeadResponseSchema.parse(JSON.parse(cached.lead_json));
             }
+            this.pruneCache();
           }
         } catch (err) {
           this.logger.warn(
@@ -183,64 +279,53 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn(
           `Idempotency key ${input.idempotencyKey} matched existing lead ${existing.id}`,
         );
-        const validatedOutput = LeadResponseSchema.parse({
-          id: existing.id,
-          name: existing.name,
-          contact: existing.contact,
-          budget: existing.budget,
-          description: existing.description,
-          status: existing.status,
-          createdAt: existing.createdAt.toISOString(),
-        }) as unknown as LeadResponse;
-
+        const validatedOutput = this.formatLeadRecord(existing);
         this.writeToL1Cache(input.idempotencyKey, validatedOutput);
-
         return validatedOutput;
       }
     }
 
-    const lead = await this.prisma.lead.create({
-      data: {
-        name: input.name,
-        contact: input.contact,
-        budget: input.budget,
-        description: input.description,
-        serviceType: input.serviceType ?? 'FULL_CYCLE_ENGINEERING',
-        referrer: input.referrer,
-        idempotencyKey: input.idempotencyKey,
-      },
-    });
-
-    // Dual-Contour Async Dispatch (Does not block mutation response)
-    queueMicrotask(() => {
-      this.telegram
-        .sendLeadNotification({
-          id: lead.id,
-          name: lead.name,
-          contact: lead.contact,
-          budget: lead.budget,
-          description: lead.description,
-          serviceType: lead.serviceType,
-          referrer: lead.referrer ?? undefined,
-        })
-        .catch((err: unknown) => {
-          this.logger.error(`Async Telegram alert failed for lead ${lead.id}`, err);
+    let lead: RawLeadRecord;
+    try {
+      lead = await this.prisma.lead.create({
+        data: {
+          name: input.name,
+          contact: input.contact,
+          budget: input.budget,
+          description: input.description,
+          serviceType: input.serviceType ?? 'FULL_CYCLE_ENGINEERING',
+          referrer: input.referrer,
+          idempotencyKey: input.idempotencyKey,
+        },
+      });
+    } catch (err: unknown) {
+      if (isPrismaUniqueConstraintError(err) && input.idempotencyKey) {
+        this.logger.warn(
+          `Prisma P2002 collision detected for idempotencyKey ${input.idempotencyKey}. Recovering via findUnique.`,
+        );
+        const existing = await this.prisma.lead.findUnique({
+          where: { idempotencyKey: input.idempotencyKey },
         });
-    });
+        if (existing) {
+          const validatedExisting = this.formatLeadRecord(existing);
+          this.writeToL1Cache(input.idempotencyKey, validatedExisting);
+          return validatedExisting;
+        }
+      }
+      throw err;
+    }
 
-    const validatedLead = LeadResponseSchema.parse({
-      id: lead.id,
-      name: lead.name,
-      contact: lead.contact,
-      budget: lead.budget,
-      description: lead.description,
-      status: lead.status,
-      createdAt: lead.createdAt.toISOString(),
-    }) as unknown as LeadResponse;
-
+    // Immediate Invariant: Parse validated lead response and populate L1 cache BEFORE outbound network calls
+    const validatedLead = this.formatLeadRecord(lead);
     if (input.idempotencyKey) {
       this.writeToL1Cache(input.idempotencyKey, validatedLead);
     }
+
+    // Zero Lead Loss: Decoupled outbound notification dispatch
+    // Guarantees lead persistence in DB & L1 cache even if Telegram is completely offline
+    queueMicrotask(() => {
+      void this.dispatchLeadNotification(lead);
+    });
 
     return validatedLead;
   }
@@ -251,18 +336,7 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
       take: 50,
     });
 
-    return leads.map((item) => {
-      const validated = LeadResponseSchema.parse({
-        id: item.id,
-        name: item.name,
-        contact: item.contact,
-        budget: item.budget,
-        description: item.description,
-        status: item.status,
-        createdAt: item.createdAt.toISOString(),
-      });
-      return validated as unknown as LeadResponse;
-    });
+    return leads.map((item) => this.formatLeadRecord(item));
   }
 
   async getLeadById(idOrSlug: string): Promise<LeadResponse | null> {
@@ -276,17 +350,6 @@ export class LeadService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (!lead) return null;
-
-    const validated = LeadResponseSchema.parse({
-      id: lead.id,
-      name: lead.name,
-      contact: lead.contact,
-      budget: lead.budget,
-      description: lead.description,
-      status: lead.status,
-      createdAt: lead.createdAt.toISOString(),
-    });
-
-    return validated as unknown as LeadResponse;
+    return this.formatLeadRecord(lead);
   }
 }

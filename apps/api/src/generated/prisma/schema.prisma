@@ -24,6 +24,8 @@ enum UserRole {
 
 enum ProductType {
   UI_KIT
+  APP_TEMPLATE
+  DICTIONARY
   CHEATSHEET_HIGH_LEVEL
   CHEATSHEET_LOW_LEVEL
   CONSULTATION_AUDIT
@@ -40,6 +42,19 @@ enum MilestoneStatus {
   PENDING
   IN_PROGRESS
   COMPLETED
+}
+
+enum WalletTxType {
+  DEPOSIT
+  PURCHASE
+  REFUND
+}
+
+enum WalletTxStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  CANCELLED
 }
 
 model Lead {
@@ -66,6 +81,7 @@ model User {
   firstName    String?
   email        String?       @unique
   role         UserRole      @default(CLIENT)
+  wallet       Wallet?
   purchases    Purchase[]
   customOrders CustomOrder[]
   sessions     Session[]
@@ -73,39 +89,77 @@ model User {
   updatedAt    DateTime      @updatedAt
 }
 
+model Wallet {
+  id                     String              @id @default(uuid())
+  userId                 String              @unique
+  user                   User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  balanceCents           Int                 @default(0)
+  lifetimeDepositedCents Int                 @default(0)
+  lifetimeSpentCents     Int                 @default(0)
+  currency               String              @default("USD")
+  transactions           WalletTransaction[]
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+}
+
+model WalletTransaction {
+  id                    String         @id @default(uuid())
+  walletId              String
+  wallet                Wallet         @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  type                  WalletTxType
+  status                WalletTxStatus @default(PENDING)
+  amountCents           Int
+  balanceAfterCents     Int?
+  provider              String         @default("WALLET")
+  stripeSessionId       String?        @unique
+  stripePaymentIntentId String?        @unique
+  idempotencyKey        String?        @unique
+  purchaseId            String?
+  description           String
+  metadata              Json           @default("{}")
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+
+  @@index([walletId, createdAt])
+}
+
 model Product {
-  id             String      @id @default(uuid())
-  slug           String      @unique
-  title          String
-  type           ProductType
-  priceUsd       Float
-  description    String
-  tier           String      @default("CORE")
-  badge          String      @default("STANDARD")
-  version        String      @default("1.0.0")
-  fileSize       String?
-  componentCount Int?
-  features       Json        @default("[]")
-  artifactKey    String      @default("")
-  isActive       Boolean     @default(true)
-  purchases      Purchase[]
-  createdAt      DateTime    @default(now())
-  updatedAt      DateTime    @updatedAt
+  id              String      @id @default(uuid())
+  slug            String      @unique
+  title           String
+  type            ProductType
+  priceUsd        Float
+  description     String
+  tier            String      @default("CORE")
+  badge           String      @default("STANDARD")
+  version         String      @default("1.0.0")
+  fileSize        String?
+  componentCount  Int?
+  features        Json        @default("[]")
+  artifactKey     String      @default("")
+  isActive        Boolean     @default(true)
+  stripeProductId String?
+  stripePriceId   String?
+  purchases       Purchase[]
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
 
   @@index([isActive])
 }
 
 model Purchase {
-  id          String      @id @default(uuid())
-  userId      String
-  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-  productId   String
-  product     Product     @relation(fields: [productId], references: [id])
-  amountUsd   Float
-  status      OrderStatus @default(PENDING)
-  downloadUrl String?
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
+  id                    String      @id @default(uuid())
+  userId                String
+  user                  User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  productId             String
+  product               Product     @relation(fields: [productId], references: [id])
+  amountUsd             Float
+  status                OrderStatus @default(PENDING)
+  downloadUrl           String?
+  stripeSessionId       String?
+  stripePaymentIntentId String?
+  createdAt             DateTime    @default(now())
+  updatedAt             DateTime    @updatedAt
 
   @@index([userId])
 }

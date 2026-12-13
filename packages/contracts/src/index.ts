@@ -41,14 +41,15 @@ export type LeadResponse = z.infer<typeof LeadResponseSchema>;
 export const UserRoleSchema = z.enum(['CLIENT', 'STUDIO_LEAD', 'ADMIN']);
 export type UserRole = z.infer<typeof UserRoleSchema>;
 
-export interface TelegramInitDataUser {
-  id: number;
-  first_name: string;
-  last_name?: string;
-  username?: string;
-  language_code?: string;
-  is_premium?: boolean;
-}
+export const TelegramInitDataUserSchema = z.object({
+  id: z.number().int().positive().safe(),
+  first_name: z.string().max(256).default(''),
+  last_name: z.string().max(256).optional(),
+  username: z.string().max(128).optional(),
+  language_code: z.string().max(32).optional(),
+  is_premium: z.boolean().optional(),
+});
+export type TelegramInitDataUser = z.infer<typeof TelegramInitDataUserSchema>;
 
 export const UserProfileSchema = z.object({
   id: z.string(),
@@ -74,6 +75,8 @@ export type AuthResponse = z.infer<typeof AuthResponseSchema>;
 
 export const ProductTypeSchema = z.enum([
   'UI_KIT',
+  'APP_TEMPLATE',
+  'DICTIONARY',
   'CHEATSHEET_HIGH_LEVEL',
   'CHEATSHEET_LOW_LEVEL',
   'CONSULTATION_AUDIT',
@@ -104,6 +107,8 @@ export const ProductResponseSchema = z.object({
   features: z.union([z.string(), z.array(z.string())]).optional(),
   artifactKey: z.string().optional(),
   isActive: z.boolean().optional(),
+  stripeProductId: z.string().nullable().optional(),
+  stripePriceId: z.string().nullable().optional(),
   createdAt: z.string(),
 });
 export type ProductResponse = z.infer<typeof ProductResponseSchema>;
@@ -124,6 +129,8 @@ export const ProductItemSchema = z.object({
   category: ProductCategorySchema.optional(),
   artifactKey: z.string().optional(),
   isActive: z.boolean().optional(),
+  stripeProductId: z.string().nullable().optional(),
+  stripePriceId: z.string().nullable().optional(),
 });
 export type ProductItem = z.infer<typeof ProductItemSchema>;
 
@@ -199,6 +206,25 @@ export const InitPurchaseSchema = z.object({
 });
 export type InitPurchaseInput = z.infer<typeof InitPurchaseSchema>;
 
+export const PaymentProviderSchema = z.enum([
+  'STRIPE',
+  'WALLET',
+  'TELEGRAM_STAR',
+  'CRYPTO',
+  'MOCK',
+]);
+export type PaymentProvider = z.infer<typeof PaymentProviderSchema>;
+
+export const ConfirmPaymentSchema = z.object({
+  purchaseId: z.string().min(1, 'Purchase ID is required'),
+  transactionId: z.string().min(1, 'Transaction ID is required'),
+  provider: PaymentProviderSchema.default('STRIPE'),
+  signature: z.string().min(1, 'Signature or payment proof is required'),
+  amountPaidUsd: z.number().finite().positive().optional(),
+  payload: z.string().optional(),
+});
+export type ConfirmPaymentInput = z.infer<typeof ConfirmPaymentSchema>;
+
 export const PurchaseResponseSchema = z.object({
   id: z.string(),
   userId: z.string(),
@@ -207,6 +233,8 @@ export const PurchaseResponseSchema = z.object({
   amountUsd: z.number(),
   status: OrderStatusSchema,
   downloadUrl: z.string().nullable().optional(),
+  stripeSessionId: z.string().nullable().optional(),
+  stripePaymentIntentId: z.string().nullable().optional(),
   createdAt: z.string(),
 });
 export type PurchaseResponse = z.infer<typeof PurchaseResponseSchema>;
@@ -221,6 +249,107 @@ export interface PurchaseContract {
   status: OrderStatus;
   purchasedAt: string;
 }
+
+export const WalletTxTypeSchema = z.enum(['DEPOSIT', 'PURCHASE', 'REFUND']);
+export type WalletTxType = z.infer<typeof WalletTxTypeSchema>;
+
+export const WalletTxStatusSchema = z.enum(['PENDING', 'COMPLETED', 'FAILED', 'CANCELLED']);
+export type WalletTxStatus = z.infer<typeof WalletTxStatusSchema>;
+
+export const WalletTransactionResponseSchema = z.object({
+  id: z.string(),
+  walletId: z.string(),
+  type: WalletTxTypeSchema,
+  status: WalletTxStatusSchema,
+  amountCents: z.number().int().positive(),
+  balanceAfterCents: z.number().int().nullable().optional(),
+  provider: PaymentProviderSchema,
+  stripeSessionId: z.string().nullable().optional(),
+  stripePaymentIntentId: z.string().nullable().optional(),
+  idempotencyKey: z.string().nullable().optional(),
+  purchaseId: z.string().nullable().optional(),
+  description: z.string(),
+  createdAt: z.string(),
+});
+export type WalletTransactionResponse = z.infer<typeof WalletTransactionResponseSchema>;
+
+export const WalletSummarySchema = z.object({
+  id: z.string(),
+  userId: z.string(),
+  balanceCents: z.number().int().nonnegative(),
+  balanceUsd: z.number().nonnegative(),
+  lifetimeDepositedCents: z.number().int().nonnegative(),
+  lifetimeSpentCents: z.number().int().nonnegative(),
+  currency: z.string().default('USD'),
+  transactions: z.array(WalletTransactionResponseSchema).default([]),
+  updatedAt: z.string(),
+});
+export type WalletSummary = z.infer<typeof WalletSummarySchema>;
+
+export const CreateStripeTopUpSchema = z.object({
+  amountUsd: z.number().finite().min(5).max(10000),
+  successUrl: z.string().url().optional(),
+  cancelUrl: z.string().url().optional(),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+});
+export type CreateStripeTopUpInput = z.infer<typeof CreateStripeTopUpSchema>;
+
+export const StripeCheckoutSessionResponseSchema = z.object({
+  sessionId: z.string(),
+  checkoutUrl: z.string(),
+  amountCents: z.number().int().positive(),
+  currency: z.string(),
+  transactionId: z.string(),
+  status: WalletTxStatusSchema,
+});
+export type StripeCheckoutSessionResponse = z.infer<typeof StripeCheckoutSessionResponseSchema>;
+
+export const CreateDirectStripeCheckoutSchema = z.object({
+  productId: z.string().min(1),
+  successUrl: z.string().url().optional(),
+  cancelUrl: z.string().url().optional(),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+});
+export type CreateDirectStripeCheckoutInput = z.infer<typeof CreateDirectStripeCheckoutSchema>;
+
+export const DirectStripeCheckoutResponseSchema = z.object({
+  purchaseId: z.string(),
+  sessionId: z.string(),
+  checkoutUrl: z.string(),
+  amountCents: z.number().int().positive(),
+  currency: z.string(),
+  status: OrderStatusSchema,
+});
+export type DirectStripeCheckoutResponse = z.infer<typeof DirectStripeCheckoutResponseSchema>;
+
+export const PurchaseWithWalletSchema = z.object({
+  productId: z.string().min(1),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+});
+export type PurchaseWithWalletInput = z.infer<typeof PurchaseWithWalletSchema>;
+
+export const WalletPurchaseOutcomeSchema = z.object({
+  purchase: PurchaseResponseSchema,
+  wallet: WalletSummarySchema,
+  transaction: WalletTransactionResponseSchema,
+});
+export type WalletPurchaseOutcome = z.infer<typeof WalletPurchaseOutcomeSchema>;
+
+export const PaymentSyncSnapshotSchema = z.object({
+  wallet: WalletSummarySchema,
+  purchases: z.array(PurchaseResponseSchema),
+  totalSettledSpendCents: z.number().int().nonnegative(),
+  stripeSettledDepositsCents: z.number().int().nonnegative(),
+  directStripeSpendCents: z.number().int().nonnegative(),
+  walletSpendCents: z.number().int().nonnegative(),
+  pendingStripeSessionsCount: z.number().int().nonnegative(),
+  settledNowCount: z.number().int().nonnegative(),
+  driftCents: z.number().int(),
+  isSynced: z.boolean(),
+  reconciledAt: z.string(),
+  syncSource: z.string(),
+});
+export type PaymentSyncSnapshot = z.infer<typeof PaymentSyncSnapshotSchema>;
 
 export const CreateCustomOrderSchema = z.object({
   title: z.string().min(3, 'Title must be at least 3 characters'),
@@ -289,5 +418,31 @@ export const SupportedLocaleSchema = z.enum(['en', 'ua', 'de', 'ar', 'es']);
 export type SupportedLocale = z.infer<typeof SupportedLocaleSchema>;
 export const SUPPORTED_LOCALES: readonly SupportedLocale[] = ['en', 'ua', 'de', 'ar', 'es'] as const;
 export const DEFAULT_LOCALE: SupportedLocale = 'en';
+
+export interface InfoTransform {
+  readonly zoom: number;
+  readonly x: number;
+  readonly y: number;
+}
+
+export const VectorGalleryPropsSchema = z.object({
+  src: z.string().min(1, 'Source URL is required'),
+  alt: z.string().optional(),
+  className: z.string().optional(),
+  style: z.record(z.string(), z.any()).optional(),
+  minZoom: z.number().positive().optional(),
+  maxZoom: z.number().positive().optional(),
+  initialZoom: z.number().positive().optional(),
+  zoomStep: z.number().positive().optional(),
+  showStatusOverlay: z.boolean().optional(),
+  enableWheelZoomWithoutCtrl: z.boolean().optional(),
+  padding: z.number().nonnegative().optional(),
+  onTransformChange: z.function().input(
+    z.tuple([AffineMatrixSchema, z.object({zoom: z.number(), x: z.number(), y: z.number()})])).output(z.void()).optional(),
+  children: z.any().optional(),
+  store: z.any().optional(),
+});
+
+export type VectorGalleryProps = z.infer<typeof VectorGalleryPropsSchema>;
 
 export * from './objects';

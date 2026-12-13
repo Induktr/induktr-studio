@@ -102,6 +102,8 @@ export const GET_PRODUCTS_QUERY = /* GraphQL */ `
       componentCount
       features
       artifactKey
+      stripeProductId
+      stripePriceId
       isActive
       createdAt
     }
@@ -117,6 +119,8 @@ export const GET_MY_PURCHASES_QUERY = /* GraphQL */ `
       amountUsd
       status
       downloadUrl
+      stripeSessionId
+      stripePaymentIntentId
       createdAt
       product {
         id
@@ -201,9 +205,212 @@ export const INIT_PURCHASE_MUTATION = /* GraphQL */ `
   }
 `;
 
+export const CONFIRM_PURCHASE_PAYMENT_MUTATION = /* GraphQL */ `
+  mutation ConfirmPurchasePayment($input: ConfirmPaymentInput!) {
+    confirmPurchasePayment(input: $input) {
+      id
+      userId
+      productId
+      amountUsd
+      status
+      downloadUrl
+      createdAt
+    }
+  }
+`;
+
 export const GET_DIGITAL_DOWNLOAD_URL_QUERY = /* GraphQL */ `
   query GetDigitalDownloadUrl($purchaseId: String!) {
     getDigitalDownloadUrl(purchaseId: $purchaseId)
+  }
+`;
+
+export const GET_MY_WALLET_QUERY = /* GraphQL */ `
+  query MyWallet {
+    myWallet {
+      id
+      userId
+      balanceCents
+      balanceUsd
+      lifetimeDepositedCents
+      lifetimeSpentCents
+      currency
+      updatedAt
+      transactions {
+        id
+        walletId
+        type
+        status
+        amountCents
+        balanceAfterCents
+        provider
+        stripeSessionId
+        stripePaymentIntentId
+        idempotencyKey
+        purchaseId
+        description
+        createdAt
+      }
+    }
+  }
+`;
+
+export const CREATE_STRIPE_TOPUP_MUTATION = /* GraphQL */ `
+  mutation CreateStripeTopUpSession($input: CreateStripeTopUpInput!) {
+    createStripeTopUpSession(input: $input) {
+      sessionId
+      checkoutUrl
+      amountCents
+      currency
+      transactionId
+      status
+    }
+  }
+`;
+
+export const SYNC_STRIPE_TOPUP_MUTATION = /* GraphQL */ `
+  mutation SyncStripeTopUpSession($sessionId: String!) {
+    syncStripeTopUpSession(sessionId: $sessionId) {
+      id
+      userId
+      balanceCents
+      balanceUsd
+      lifetimeDepositedCents
+      lifetimeSpentCents
+      currency
+      updatedAt
+      transactions {
+        id
+        walletId
+        type
+        status
+        amountCents
+        balanceAfterCents
+        provider
+        stripeSessionId
+        purchaseId
+        description
+        createdAt
+      }
+    }
+  }
+`;
+
+export const PURCHASE_WITH_WALLET_MUTATION = /* GraphQL */ `
+  mutation PurchaseWithWallet($input: PurchaseWithWalletInput!) {
+    purchaseWithWallet(input: $input) {
+      purchase {
+        id
+        userId
+        productId
+        amountUsd
+        status
+        downloadUrl
+        createdAt
+      }
+      wallet {
+        id
+        balanceCents
+        balanceUsd
+        lifetimeDepositedCents
+        lifetimeSpentCents
+        currency
+        updatedAt
+      }
+      transaction {
+        id
+        type
+        status
+        amountCents
+        balanceAfterCents
+        provider
+        purchaseId
+        description
+        createdAt
+      }
+    }
+  }
+`;
+
+export const CREATE_DIRECT_STRIPE_CHECKOUT_MUTATION = /* GraphQL */ `
+  mutation CreateDirectStripeCheckout($input: CreateDirectStripeCheckoutInput!) {
+    createDirectStripeCheckout(input: $input) {
+      purchaseId
+      sessionId
+      checkoutUrl
+      amountCents
+      currency
+      status
+    }
+  }
+`;
+
+export const SYNC_DIRECT_STRIPE_PURCHASE_MUTATION = /* GraphQL */ `
+  mutation SyncDirectStripePurchase($sessionId: String!, $purchaseId: ID) {
+    syncDirectStripePurchase(sessionId: $sessionId, purchaseId: $purchaseId) {
+      id
+      userId
+      productId
+      amountUsd
+      status
+      downloadUrl
+      stripeSessionId
+      stripePaymentIntentId
+      createdAt
+    }
+  }
+`;
+
+export const RECONCILE_PAYMENT_STATE_MUTATION = /* GraphQL */ `
+  mutation ReconcilePaymentState($clientKnownSpendCents: Int) {
+    reconcilePaymentState(clientKnownSpendCents: $clientKnownSpendCents) {
+      totalSettledSpendCents
+      stripeSettledDepositsCents
+      directStripeSpendCents
+      walletSpendCents
+      pendingStripeSessionsCount
+      settledNowCount
+      driftCents
+      isSynced
+      reconciledAt
+      syncSource
+      wallet {
+        id
+        userId
+        balanceCents
+        balanceUsd
+        lifetimeDepositedCents
+        lifetimeSpentCents
+        currency
+        updatedAt
+        transactions {
+          id
+          walletId
+          type
+          status
+          amountCents
+          balanceAfterCents
+          provider
+          stripeSessionId
+          stripePaymentIntentId
+          idempotencyKey
+          purchaseId
+          description
+          createdAt
+        }
+      }
+      purchases {
+        id
+        userId
+        productId
+        amountUsd
+        status
+        downloadUrl
+        stripeSessionId
+        stripePaymentIntentId
+        createdAt
+      }
+    }
   }
 `;
 
